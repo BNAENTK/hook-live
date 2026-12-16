@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HooK Live</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav class="rail" aria-label="주 메뉴">
+    <img class="rail-logo" src="logo.png" alt="HooK Live">
+    <button class="rail-item is-on" type="button" data-page="live">방송</button>
+    <button class="rail-item" type="button" data-page="settings">설정</button>
+    <div class="rail-foot" id="engine-info">엔진 시작 중…</div>
+  </nav>
+
+  <!-- 방송 화면 -->
+  <main class="page" id="page-live">
+    <header class="bar">
+      <h1>방송</h1>
+      <!-- 고른 소스를 미리보기 안에서 배치하는 단추들 -->
+      <div class="arrange" id="arrange">
+        <div class="seg" id="layout-seg" hidden>
+          <button type="button" data-layout="main" class="is-on">가로</button>
+          <button type="button" data-layout="vertical">세로</button>
+        </div>
+        <button class="mini" type="button" data-how="fit" title="비율을 지키며 화면 안에 맞춤">맞춤</button>
+        <button class="mini" type="button" data-how="fill" title="비율을 지키며 화면을 가득 채움">채움</button>
+        <button class="mini" type="button" data-how="stretch" title="비율 무시하고 화면에 늘림">늘림</button>
+        <button class="mini" type="button" data-how="center" title="화면 가운데로">가운데</button>
+        <button class="mini" type="button" data-how="rotate" title="90도 돌리기">회전</button>
+        <button class="mini" type="button" data-how="reset" title="위치·크기·자르기를 처음으로">초기화</button>
+      </div>
+      <div class="chips">
+        <span class="chip" id="chip-video">–</span>
+        <span class="chip" id="chip-stats" hidden></span>
+        <span class="chip chip-on" id="chip-rec" hidden>● 녹화 중</span>
+        <span class="chip chip-on" id="chip-live" hidden>● 송출 중</span>
+      </div>
+    </header>
+
+    <div class="work">
+      <section class="preview-wrap" aria-label="미리보기">
+        <!-- 이 자리에 libobs 가 자식 창으로 직접 그린다. 마우스는 이 요소가 받는다. -->
+        <div class="preview" id="preview" tabindex="0"></div>
+        <!-- 팝업이 열려 미리보기를 숨겼을 때 보이는 자리 표시 -->
+        <div class="preview-hidden" id="preview-hidden" hidden>미리보기를 잠시 가렸습니다</div>
+      </section>
+
+      <aside class="side">
+        <section class="panel">
+          <h2>방송 제어</h2>
+          <div class="stack">
+            <button class="btn btn-key" id="btn-live" type="button">송출 시작</button>
+            <button class="btn" id="btn-rec" type="button">녹화 시작</button>
+          </div>
+          <p class="msg" id="msg" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>송출 대상</h2>
+            <button class="mini" id="btn-add-target" type="button" title="송출 대상 추가">＋</button>
+          </div>
+          <ul class="list" id="targets"></ul>
+          <p class="hint" id="targets-empty">송출 대상이 없습니다. ＋ 를 눌러 서버 주소와 스트림 키를 넣어 주세요.</p>
+        </section>
+
+        <section class="panel">
+          <h2>장면 전환</h2>
+          <div class="row">
+            <select id="transition-kind" aria-label="전환 효과"></select>
+            <input id="transition-ms" type="number" min="0" max="5000" step="50" aria-label="전환 시간(ms)">
+            <span class="unit">ms</span>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>유케 오버레이</h2>
+            <span class="dot" id="yukke-dot" title="유케 연결 상태"></span>
+          </div>
+          <p class="hint" id="yukke-state">유케를 찾는 중…</p>
+          <button class="btn btn-wide" id="btn-yukke" type="button">오버레이 추가</button>
+        </section>
+      </aside>
+
+      <!-- 소스 설정과 필터. 미리보기를 보면서 고칠 수 있게 오른쪽 칸 자리에 연다. -->
+      <aside class="drawer panel" id="drawer" hidden>
+        <header class="panel-head">
+          <h2 id="drawer-title"></h2>
+          <div class="tools">
+            <button class="mini" id="drawer-rename" type="button" title="이름 바꾸기">✎</button>
+            <button class="mini" id="drawer-close" type="button" title="닫기">✕</button>
+          </div>
+        </header>
+        <div class="tabs" id="drawer-tabs">
+          <button type="button" data-tab="props" class="is-on">설정</button>
+          <button type="button" data-tab="filters">필터</button>
+        </div>
+        <div class="drawer-body scroll" id="drawer-body"></div>
+      </aside>
+    </div>
+
+    <footer class="dock">
+      <section class="panel dock-col">
+        <div class="panel-head">
+          <h2>장면</h2>
+          <div class="tools">
+            <button class="mini" id="scene-add" type="button" title="장면 추가">＋</button>
+            <button class="mini" id="scene-rename" type="button" title="이름 바꾸기">✎</button>
+            <button class="mini" id="scene-remove" type="button" title="장면 삭제">－</button>
+          </div>
+        </div>
+        <ul class="list scroll" id="scenes"></ul>
+      </section>
+
+      <section class="panel dock-col">
+        <div class="panel-head">
+          <h2>소스</h2>
+          <div class="tools">
+            <button class="mini" id="item-add" type="button" title="소스 추가">＋</button>
+            <button class="mini" id="item-props" type="button" title="소스 설정">⚙</button>
+            <button class="mini" id="item-filters" type="button" title="필터">◐</button>
+            <button class="mini" id="item-up" type="button" title="위로">▲</button>
+            <button class="mini" id="item-down" type="button" title="아래로">▼</button>
+            <button class="mini" id="item-remove" type="button" title="소스 삭제">－</button>
+          </div>
+        </div>
+        <ul class="list scroll" id="items"></ul>
+      </section>
+
+      <section class="panel dock-col dock-mixer">
+        <div class="panel-head">
+          <h2>오디오 믹서</h2>
+          <div class="tools">
+            <button class="mini" id="audio-add" type="button" title="마이크·소리 장치 추가">＋</button>
+          </div>
+        </div>
+        <ul class="mixer scroll" id="mixer"></ul>
+      </section>
+    </footer>
+  </main>
+
+  <!-- 설정 화면 -->
+  <main class="page" id="page-settings" hidden>
+    <header class="bar"><h1>설정</h1></header>
+    <div class="settings scroll">
+      <section class="panel">
+        <h2>영상</h2>
+        <div class="grid2">
+          <label class="field"><span>방송 화면 크기</span>
+            <select id="set-canvas"></select></label>
+          <label class="field"><span>초당 장수(fps)</span>
+            <select id="set-fps"><option>30</option><option>60</option></select></label>
+        </div>
+        <label class="check"><input id="set-vertical" type="checkbox"> 세로 화면(9:16)도 함께 출력</label>
+        <p class="hint">크기나 fps 를 바꾸려면 녹화와 송출을 먼저 멈춰야 합니다.</p>
+      </section>
+
+      <section class="panel">
+        <h2>송출</h2>
+        <div class="grid2">
+          <label class="field"><span>영상 비트레이트(kbps)</span>
+            <input id="set-stream-vb" type="number" min="500" max="51000" step="100"></label>
+          <label class="field"><span>소리 비트레이트(kbps)</span>
+            <select id="set-stream-ab"><option>96</option><option>128</option><option>160</option><option>192</option><option>320</option></select></label>
+        </div>
+        <label class="check"><input id="set-hw" type="checkbox"> 그래픽 카드 인코더를 먼저 쓰기</label>
+      </section>
+
+      <section class="panel">
+        <h2>녹화</h2>
+        <label class="field"><span>저장 폴더</span>
+          <input id="set-rec-dir" type="text" spellcheck="false"></label>
+        <div class="row row-gap">
+          <button class="btn" id="set-rec-browse" type="button">폴더 고르기</button>
+          <button class="btn" id="set-rec-open" type="button">폴더 열기</button>
+        </div>
+        <div class="grid2">
+          <label class="field"><span>파일 형식</span>
+            <select id="set-rec-format"></select></label>
+          <label class="field"><span>영상 비트레이트(kbps)</span>
+            <input id="set-rec-vb" type="number" min="500" max="100000" step="500"></label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>단축키</h2>
+        <p class="hint">칸을 누른 뒤 원하는 키 조합을 누릅니다. Esc 를 누르면 비웁니다. 다른 프로그램을 쓰는 중에도 동작합니다.</p>
+        <div class="hotkeys" id="hotkeys"></div>
+      </section>
+
+      <section class="panel">
+        <h2>장면 묶음</h2>
+        <p class="hint">장면과 소스는 바꿀 때마다 자동으로 저장됩니다.</p>
+        <div class="row">
+          <button class="btn" id="col-export" type="button">파일로 내보내기</button>
+          <button class="btn" id="col-import" type="button">파일에서 불러오기</button>
+          <button class="btn" id="col-import-obs" type="button">OBS 장면 묶음 가져오기</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>정보</h2>
+        <p class="hint" id="about"></p>
+      </section>
+
+      <div class="savebar">
+        <p class="msg" id="set-msg" role="status" aria-live="polite"></p>
+        <button class="btn btn-key" id="set-save" type="button">설정 저장</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- 팝업. 열려 있는 동안 미리보기는 숨긴다(자식 창이 웹 요소를 가리기 때문). -->
+  <div class="modal-back" id="modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-head">
+        <h2 id="modal-title"></h2>
+        <button class="mini" id="modal-close" type="button" title="닫기">✕</button>
+      </header>
+      <div class="modal-body scroll" id="modal-body"></div>
+      <footer class="modal-foot" id="modal-foot"></footer>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

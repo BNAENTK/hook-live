@@ -1,0 +1,32 @@
+[package]
+name = "studio-app"
+description = "유케 모양의 방송 프로그램 화면 (Tauri 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+studio-engine = { path = "../studio-engine" }
+# custom-protocol: tauri CLI 없이 cargo 만으로 빌드해도 ui/ 폴더를 실행 파일에 넣어 쓴다.
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = "0.4"
+anyhow = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Com",
+] }

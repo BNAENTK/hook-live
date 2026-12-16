@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/studio-engine", "crates/studio-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# OBS(libobs)는 GPL-2.0-or-later, libobs-rs 는 GPL-3.0 이다. 묶은 결과물은 GPL-3.0 을 따른다.
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# libobs-rs 는 OBS 32.1.0 에 맞춘 바인딩이다. 실행 폴더의 OBS 배포본도 32.1.x 여야 한다.
+libobs-wrapper = "10.0.2"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = "0.61"
+
+[profile.release]
+# 배포본은 작게. 디버그 정보는 넣지 않는다.
+strip = true

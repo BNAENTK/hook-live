@@ -1,0 +1,71 @@
+﻿# release 빌드를 설치 파일 하나로 묶는다.
+#
+# 먼저 해 둘 것:
+#   cargo build --release -p studio-app
+#   .\scripts\prepare-obs.ps1 -ObsDir <OBS zip 을 푼 폴더> -OutDir <target\release>
+#
+# 사용: .\scripts\package.ps1 -ReleaseDir <target\release> -OutDir <결과 폴더> [-MakeNsis <makensis.exe>]
+#
+# 결과: <OutDir>\HooK-Live-Setup-<판>.exe, 그리고 설치될 파일을 모은 <OutDir>\stage.
+# 경로에 한글이 있으면 makensis 가 못 읽을 수 있어서 OutDir 은 영문 경로로 준다.
+param(
+    [Parameter(Mandatory = $true)][string]$ReleaseDir,
+    [Parameter(Mandatory = $true)][string]$OutDir,
+    [string]$MakeNsis,
+    # Visual C++ 런타임 DLL 이 있는 폴더. 안 주면 설치된 Visual Studio 에서 찾는다.
+    [string]$CrtDir
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$utf8 = New-Object Text.UTF8Encoding($true)
+
+foreach ($f in 'studio-app.exe', 'obs.dll', 'data', 'obs-plugins') {
+    if (-not (Test-Path (Join-Path $ReleaseDir $f))) { throw "release 폴더에 $f 가 없다. 빌드와 prepare-obs.ps1 을 먼저 돌린다: $ReleaseDir" }
+}
+if (-not $MakeNsis) { $MakeNsis = (Get-Command makensis -ErrorAction SilentlyContinue).Source }
+if (-not $MakeNsis -or -not (Test-Path $MakeNsis)) { throw 'makensis.exe 를 찾지 못했다. -MakeNsis 로 경로를 준다.' }
+$version = (Get-Content (Join-Path $root 'crates\studio-app\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+
+# 1. 설치될 파일을 한 폴더에 모은다. cargo 가 만든 중간 파일은 뺀다.
+$stage = Join-Path $OutDir 'stage'
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force $stage | Out-Null
+& robocopy $ReleaseDir $stage /E /NFL /NDL /NJH /NJS /NP `
+    /XD .fingerprint build deps examples incremental `
+    /XF *.pdb *.d *.rlib *.lib *.exp .cargo-lock .cargo-artifact-lock .cargo-build-lock studio-app.exe smoke.exe | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "복사 실패($LASTEXITCODE)" }
+Copy-Item (Join-Path $ReleaseDir 'studio-app.exe') (Join-Path $stage 'HooK Live.exe')
+
+# 2. Visual C++ 런타임. OBS 와 이 프로그램이 쓰는데, 깔려 있지 않은 PC 가 있다.
+if (-not $CrtDir) {
+    $CrtDir = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT", `
+        "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+}
+if ($CrtDir -and (Test-Path $CrtDir)) { Copy-Item (Join-Path $CrtDir '*.dll') $stage }
+else { Write-Warning 'Visual C++ 런타임을 찾지 못해 넣지 않았다. 런타임이 없는 PC 에서는 프로그램이 켜지지 않는다.' }
+
+# 3. 라이선스와 들어 있는 프로그램 목록.
+Copy-Item (Join-Path $root 'COPYING') (Join-Path $stage 'COPYING.txt')
+Copy-Item (Join-Path $root 'licenses\Pretendard-OFL.txt') $stage
+Push-Location $root
+try { $crates = & cargo tree -p studio-app --prefix none -e normal --format '{p} | {l}' 2>$null }
+finally { Pop-Location }
+if ($LASTEXITCODE -ne 0 -or -not $crates) { throw 'cargo tree 로 꾸러미 목록을 뽑지 못했다.' }
+# 같은 꾸러미가 여러 번 나오고, 이 저장소의 것은 뒤에 경로가 붙는다.
+$crates = $crates | ForEach-Object { ($_ -replace ' \(\*\)$', '' -replace ' \([^)]*\)', '').Trim() } | Where-Object { $_ } | Sort-Object -Unique
+$notice = (Get-Content (Join-Path $root 'THIRD-PARTY.md') -Raw -Encoding UTF8).TrimEnd() + "`r`n`r`n" + ($crates -join "`r`n") + "`r`n"
+[IO.File]::WriteAllText((Join-Path $stage 'THIRD-PARTY.txt'), $notice, $utf8)
+
+# 4. 설치 파일. 스크립트와 아이콘은 영문 경로로 옮겨서 준다.
+$nsi = Join-Path $OutDir 'hook-live.nsi'
+$icon = Join-Path $OutDir 'icon.ico'
+Copy-Item (Join-Path $root 'installer\hook-live.nsi') $nsi -Force
+Copy-Item (Join-Path $root 'crates\studio-app\icons\icon.ico') $icon -Force
+$sizeKb = [int]((Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
+$setup = Join-Path $OutDir "HooK-Live-Setup-$version.exe"
+& $MakeNsis /V2 "/DSTAGE=$stage" "/DOUTFILE=$setup" "/DICON=$icon" "/DVERSION=$version" "/DSIZEKB=$sizeKb" $nsi
+if ($LASTEXITCODE -ne 0) { throw "makensis 실패($LASTEXITCODE)" }
+Remove-Item $nsi, $icon -Force
+"설치 파일: $setup ($([int]((Get-Item $setup).Length / 1MB)) MB, 설치 뒤 $([int]($sizeKb / 1KB)) MB)"
