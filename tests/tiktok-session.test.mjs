@@ -123,8 +123,8 @@ test("Windows DPAPI와 로컬 HTTPS 재시작, 인증되지 않은 접근 차단
     assert.equal(await sessionAction(again, "status"), "connected");
     if (process.env.HOOK_TEST_APP_DIR) {
       const runtime = join(process.env.HOOK_TEST_APP_DIR, "hook-login");
-      // Run the checked-in entry point. A stale helper used to open the browser with the fixture key.
-      const entry = join(import.meta.dirname, "../crates/studio-app/login/main.cjs");
+      // Load the checked-in helper only after the test disables external browser launches.
+      const entry = join(import.meta.dirname, "electron-session.cjs");
       for (const [args, expected] of [[["--hook-status"], 21], [[], 10], [["--hook-login"], 10]]) {
         const check = spawn(join(runtime, "electron.exe"), [entry, "--user-data-dir=" + join(root, "electron"), ...args],
           { env: { ...process.env, ...server.client }, windowsHide: true, timeout: 12000 });

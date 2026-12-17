@@ -99,7 +99,7 @@ export function renderChannels() {
       return el("button", {
         class: `chan${ready ? " is-on" : ""}`, type: "button", disabled: busy,
         title: ready ? `${channel.name} 연결됨. 눌러서 키를 바꾸거나 연결을 끊습니다.` : `${channel.name} 연결`,
-        onclick: () => channel.id === "tiktok" && state.streamlabs ? openStreamlabs() : openConnect(channel),
+        onclick: () => channel.id === "tiktok" && state.streamlabs ? openStreamlabs({ connect: true }) : openConnect(channel),
       }, badge(channel), el("span", { text: channel.name }), ready ? el("b", { class: "tick", text: "✓", "aria-label": "연결됨" }) : null);
     }),
   );
@@ -112,13 +112,13 @@ export function finishStreamlabs() {
   if (panel?.isConnected) closeModal();
 }
 
-export function openStreamlabs() {
+export function openStreamlabs({ connect = false } = {}) {
   if (panel || isModalOpen() || state.starting || state.snap?.streaming || !state.streamlabs) return;
   const channel = CHANNELS.find(c => c.id === "tiktok");
   const status = el("p", { class: "tt-progress", role: "status", text: "TikTok 설정을 준비하고 있습니다…" });
   const slot = el("div", { class: "tt-viewport" }, status);
-  const help = el("span", { class: "tt-steps", role: "status", text: "Streamlabs에서 TikTok 계정을 연결하세요." });
-  const settings = el("button", { class: "btn btn-key", type: "button", text: "로그인 · 방송 설정", disabled: true,
+  const help = el("span", { class: "tt-steps", role: "status", text: "처음이면 Log In & Get Started, 연결했다면 방송 설정을 누르세요." });
+  const settings = el("button", { class: "btn btn-key", type: "button", text: "방송 설정", disabled: true,
     onclick: () => showSettings() });
   const manual = el("button", { class: "btn", type: "button", text: "키로 연결",
     onclick: () => openConnect(channel) });
@@ -164,7 +164,9 @@ export function openStreamlabs() {
       status.hidden = true;
       if (!ready) {
         ready = true;
-        await showSettings();
+        // 연결 화면에서 송출 설정을 먼저 열면 신규 사용자의 로그인 버튼이 가려진다.
+        if (connect) settings.disabled = false;
+        else await showSettings();
       }
       requestAnimationFrame(place);
     } catch (e) {
@@ -177,7 +179,7 @@ export function openStreamlabs() {
     settings.disabled = true;
     try {
       await invoke("streamlabs_open");
-      help.textContent = "Streamlabs  ·  TikTok 선택  ›  제목과 카테고리 입력  ›  공개 범위 확인 후 방송 시작";
+      help.textContent = "TikTok이 안 보이면 Close를 눌러 로그인과 계정 연결을 확인하세요.";
     } catch (e) {
       help.textContent = String(e);
     } finally {
