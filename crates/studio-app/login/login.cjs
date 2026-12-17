@@ -6,12 +6,48 @@ const redirect = "http://127.0.0.1:3455/callback/";
 
 function settings(env) {
   const key = env.HOOK_TIKTOK_CLIENT_KEY;
-  if (!key || !env.HOOK_TIKTOK_EXCHANGE_URL) return null;
+  if (!key?.trim() || !env.HOOK_TIKTOK_EXCHANGE_URL?.trim()) return null;
   const url = new URL(env.HOOK_TIKTOK_EXCHANGE_URL);
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
     throw Error("Invalid exchange URL");
   }
+  const localCert = env.HOOK_TIKTOK_SANDBOX_CERT;
+  if (localCert) {
+    if (url.hostname !== "127.0.0.1" || !url.port || url.pathname !== "/verify") {
+      throw Error("Invalid local verifier URL");
+    }
+    const auth = env.HOOK_TIKTOK_SESSION_AUTH;
+    if (auth && !/^[0-9a-f]{64}$/.test(auth)) throw Error("Invalid session configuration");
+    return { key, url, transport: localVerifier(url, localCert, auth), persistent: !!auth };
+  }
   return { key, url };
+}
+
+// Trust only this run's certificate, only for the local Sandbox verifier.
+// Keep normal certificate and host verification for TikTok and all other URLs.
+function localVerifier(endpoint, cert, auth) {
+  const https = require("node:https");
+  const ca = Buffer.from(cert, "base64").toString("utf8");
+  return (url, { method, headers, body, signal }) => new Promise((resolve, reject) => {
+    if (String(url) !== endpoint.href) return reject(Error("Unexpected verifier"));
+    const request = https.request(endpoint, {
+      method, headers: auth ? { ...headers, Authorization: "Bearer " + auth } : headers,
+      signal, ca, rejectUnauthorized: true, agent: false,
+    }, response => {
+      let result = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => {
+        result += chunk;
+        if (result.length > 1024) response.destroy(Error("Invalid result"));
+      });
+      response.on("error", reject);
+      response.on("end", () => resolve({
+        ok: response.statusCode === 200, json: async () => JSON.parse(result),
+      }));
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
 }
 
 // Production callers supply Electron's external browser and the app's own HTTPS verifier.
@@ -72,4 +108,13 @@ async function verify(url, payload, transport = fetch) {
   const result = await response.json();
   return result?.verified === true && result?.scope === "user.info.basic";
 }
-module.exports = { settings, authorize, verify, redirect };
+async function sessionAction(config, action) {
+  if (!config.persistent || !["status", "logout"].includes(action)) throw Error("Unsupported session");
+  const result = await config.transport(config.url, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }), signal: AbortSignal.timeout(25000),
+  });
+  if (!result.ok) throw Error("Session unavailable");
+  return (await result.json()).state;
+}
+module.exports = { settings, authorize, verify, redirect, sessionAction };

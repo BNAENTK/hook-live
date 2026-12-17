@@ -8,9 +8,14 @@
 ;   SIZEKB   설치 뒤 크기(KB). "프로그램 추가/제거"에 보인다.
 ;
 ; 관리자 권한 없이 사용자 폴더에 설치한다. 설정과 장면(%APPDATA%\HooK Live)은 지울 때 남긴다.
+;
+; 자동 업데이트는 프로그램이 이 설치 파일을 "/S /RUN /D=<설치된 폴더>" 로 돌린 뒤 꺼진다
+; (crates\studio-app\src\update.rs). 그래서 조용한 설치(/S)에서는 프로그램이 꺼질 때까지
+; 기다렸다가 덮어쓰고, /RUN 이 있으면 끝난 뒤 프로그램을 다시 켠다.
 
 Unicode true
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !ifndef STAGE
   !error "STAGE 를 주어야 한다"
@@ -47,6 +52,7 @@ BrandingText "${APP} ${VERSION}"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${STAGE}\COPYING.txt"
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -67,25 +73,80 @@ Function .onInit
   found:
 FunctionEnd
 
+; 스택에 놓인 파일을 쓸 수 있는지 본다. 결과를 스택에 남긴다: "0" 쓸 수 있다(또는 파일이 없다), "1" 잠겨 있다.
+; 조용한 설치에서는 풀릴 때까지 최대 60초 기다린다(업데이트할 때 프로그램이 꺼지는 중이다).
+Function WaitFree
+  Exch $0
+  Push $1
+  Push $2
+  StrCpy $2 0
+  IfFileExists "$0" 0 wf_free
+  wf_try:
+    ClearErrors
+    FileOpen $1 "$0" a
+    IfErrors wf_busy
+    FileClose $1
+    Goto wf_free
+  wf_busy:
+    IfSilent 0 wf_locked
+    IntOp $2 $2 + 1
+    IntCmp $2 120 wf_locked 0 wf_locked
+    Sleep 500
+    Goto wf_try
+  wf_locked:
+    StrCpy $0 1
+    Goto wf_end
+  wf_free:
+    StrCpy $0 0
+  wf_end:
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
 Section "HooK Live"
   SectionIn RO
 
   ; 덮어 설치할 때 프로그램이 켜져 있으면 파일이 잠겨 있다.
-  IfFileExists "$INSTDIR\${EXE}" 0 inst_free
   inst_check:
-    ClearErrors
-    FileOpen $0 "$INSTDIR\${EXE}" a
-    IfErrors 0 inst_close
+    Push "$INSTDIR\${EXE}"
+    Call WaitFree
+    Pop $0
+    StrCmp $0 0 inst_free
     IfSilent inst_abort
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "HooK Live 가 켜져 있습니다. 끄고 '다시 시도'를 누르세요." IDRETRY inst_check
   inst_abort:
     Abort "HooK Live 가 켜져 있어 설치하지 못했습니다."
-  inst_close:
-    FileClose $0
   inst_free:
+  ; 웹 페이지 소스의 도우미 프로세스는 프로그램이 꺼진 뒤 1~2초 더 살아 있다. 그동안 이 파일들이 잠겨 있다.
+  ; 조용한 설치에서는 물어볼 수 없으니 풀릴 때까지 기다린다. 화면이 있을 때는 설치 프로그램이 묻는다.
+  IfSilent 0 inst_copy
+  Push "$INSTDIR\obs-plugins\64bit\obs-browser-page.exe"
+  Call WaitFree
+  Pop $0
+  StrCmp $0 0 0 inst_abort
+  Push "$INSTDIR\obs-plugins\64bit\libcef.dll"
+  Call WaitFree
+  Pop $0
+  StrCmp $0 0 0 inst_abort
+  Push "$INSTDIR\obs.dll"
+  Call WaitFree
+  Pop $0
+  StrCmp $0 0 0 inst_abort
+  inst_copy:
 
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*.*"
+  ; Only upgrade a known existing r144 installation. Never download on silent update.
+  IfFileExists "$APPDATA\HooK Live\plugins\sl-browser-plugin\bin\64bit\sl-browser-plugin.dll" 0 sl_upgrade_done
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File "$INSTDIR\install-streamlabs.ps1" -Runtime "$INSTDIR" -UpgradeOnly'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" sl_upgrade_done
+  DetailPrint "Streamlabs 업데이트 보류. 기존 플러그인을 유지합니다."
+  IfSilent sl_upgrade_done
+  MessageBox MB_OK|MB_ICONEXCLAMATION "Streamlabs를 갱신하지 못했습니다. HooK Live와 관련 프로그램을 완전히 종료하고 다시 설치하세요."
+  sl_upgrade_done:
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
@@ -101,6 +162,25 @@ Section "HooK Live"
   WriteRegDWORD HKCU "${UNINST}" "EstimatedSize" ${SIZEKB}
   WriteRegDWORD HKCU "${UNINST}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST}" "NoRepair" 1
+
+  ; 업데이트로 돌린 것이면(/RUN) 프로그램을 다시 켠다. 조용한 설치에서는 마침 화면이 없어서 여기서 한다.
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/RUN" $R1
+  IfErrors inst_done
+  Exec '"$INSTDIR\${EXE}"'
+  inst_done:
+SectionEnd
+
+Section /o "TikTok LIVE · Streamlabs 공식 서버에서 다운로드 (선택)" SecStreamlabs
+  IfSilent sl_done
+  DetailPrint "Streamlabs r144 다운로드 및 파일 검증 중..."
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File "$INSTDIR\install-streamlabs.ps1" -Runtime "$INSTDIR"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" sl_done
+  MessageBox MB_OK|MB_ICONEXCLAMATION "HooK Live 설치는 완료됐습니다. Streamlabs 다운로드 또는 검증에 실패했습니다. 틱톡 연결 화면에서 다시 시도하세요."
+  sl_done:
 SectionEnd
 
 Section "Uninstall"
@@ -134,7 +214,26 @@ Section "Uninstall"
     RMDir /r "$INSTDIR\obs-plugins"
     Delete "$INSTDIR\*.dll"
     Delete "$INSTDIR\*.exe"
+    Delete "$INSTDIR\platforms\qminimal.dll"
+    Delete "$INSTDIR\platforms\qwindows.dll"
+    RMDir "$INSTDIR\platforms"
+    Delete "$INSTDIR\styles\qmodernwindowsstyle.dll"
+    RMDir "$INSTDIR\styles"
+    Delete "$INSTDIR\imageformats\qgif.dll"
+    Delete "$INSTDIR\imageformats\qicns.dll"
+    Delete "$INSTDIR\imageformats\qico.dll"
+    Delete "$INSTDIR\imageformats\qjpeg.dll"
+    Delete "$INSTDIR\imageformats\qsvg.dll"
+    Delete "$INSTDIR\imageformats\qtga.dll"
+    Delete "$INSTDIR\imageformats\qtiff.dll"
+    Delete "$INSTDIR\imageformats\qwbmp.dll"
+    Delete "$INSTDIR\imageformats\qwebp.dll"
+    RMDir "$INSTDIR\imageformats"
+    Delete "$INSTDIR\iconengines\qsvgicon.dll"
+    RMDir "$INSTDIR\iconengines"
     Delete "$INSTDIR\COPYING.txt"
+    Delete "$INSTDIR\install-streamlabs.ps1"
+    Delete "$INSTDIR\HooK-Live-Streamlabs-r144-hook1.zip"
     Delete "$INSTDIR\THIRD-PARTY.txt"
     Delete "$INSTDIR\Pretendard-OFL.txt"
     IfFileExists "$INSTDIR\obs-plugins\*.*" un_wait

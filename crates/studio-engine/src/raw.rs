@@ -115,6 +115,18 @@ impl Data {
         unsafe { obs::obs_data_get_bool(self.0, cs(key).as_ptr()) }
     }
 
+    /// 값이 적혀 있지 않으면 `default` 를 준다(OBS 가 "멀티뷰에 표시"를 켠 채로 시작하는 것과 같다).
+    pub fn get_bool_or(&self, key: &str, default: bool) -> bool {
+        unsafe {
+            let key = cs(key);
+            if obs::obs_data_has_user_value(self.0, key.as_ptr()) {
+                obs::obs_data_get_bool(self.0, key.as_ptr())
+            } else {
+                default
+            }
+        }
+    }
+
     pub fn get_obj(&self, key: &str) -> Option<Data> {
         unsafe { Data::from_owned(obs::obs_data_get_obj(self.0, cs(key).as_ptr())) }
     }
@@ -219,26 +231,28 @@ impl Source {
 
     pub fn create(id: &str, name: &str, settings: Option<&Data>) -> Option<Self> {
         let settings = settings.map_or(ptr::null_mut(), Data::as_ptr);
-        unsafe {
+        // OBS 처럼 화면 스레드에서 만든다. Qt 객체를 품는 소스(VST 필터 등)는 만든 스레드의 메시지 줄에
+        // 매이므로, 다른 스레드에서 만들면 그 소스의 창이 뜨지 않는다.
+        crate::ui::run_sync(|| unsafe {
             Self::from_owned(obs::obs_source_create(
                 cs(id).as_ptr(),
                 cs(name).as_ptr(),
                 settings,
                 ptr::null_mut(),
             ))
-        }
+        })
     }
 
     /// 저장 목록과 이름 찾기에 나오지 않는 소스.
     pub fn create_private(id: &str, name: &str, settings: Option<&Data>) -> Option<Self> {
         let settings = settings.map_or(ptr::null_mut(), Data::as_ptr);
-        unsafe {
+        crate::ui::run_sync(|| unsafe {
             Self::from_owned(obs::obs_source_create_private(
                 cs(id).as_ptr(),
                 cs(name).as_ptr(),
                 settings,
             ))
-        }
+        })
     }
 
     pub fn ptr(&self) -> *mut obs::obs_source_t {
@@ -377,9 +391,39 @@ impl M4 {
         let (dx, dy) = (px - self.t[0], py - self.t[1]);
         Some(((d * dx - c * dy) / det, (a * dy - b * dx) / det))
     }
+
+    /// 이 변환을 먼저 하고 `outer` 를 이어서 하는 변환. 묶음 안 항목의 네모를 캔버스 좌표로 옮길 때 쓴다.
+    pub fn then(&self, outer: &M4) -> M4 {
+        let turn = |v: &[f32; 4]| {
+            [
+                v[0] * outer.x[0] + v[1] * outer.y[0],
+                v[0] * outer.x[1] + v[1] * outer.y[1],
+                0.0,
+                0.0,
+            ]
+        };
+        let (tx, ty) = outer.apply(self.t[0], self.t[1]);
+        M4 {
+            x: turn(&self.x),
+            y: turn(&self.y),
+            z: [0.0, 0.0, 1.0, 0.0],
+            t: [tx, ty, 0.0, 1.0],
+        }
+    }
+
+    /// 캔버스에서 잰 거리 `(dx, dy)` 를 이 변환 안쪽의 거리로 바꾼다(자리 옮김은 빼고 돌림·늘림만 되돌린다).
+    pub fn unturn(&self, dx: f32, dy: f32) -> Option<(f32, f32)> {
+        let (a, b, c, d) = (self.x[0], self.x[1], self.y[0], self.y[1]);
+        let det = a * d - b * c;
+        if det.abs() < 1e-6 {
+            return None;
+        }
+        Some(((d * dx - c * dy) / det, (a * dy - b * dx) / det))
+    }
 }
 
 /// 16 바이트 정렬된 `vec4`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C, align(16))]
 pub struct V4(pub [f32; 4]);
 

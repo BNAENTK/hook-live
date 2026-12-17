@@ -1,8 +1,20 @@
 // OBS 소스·필터의 설정 항목을 양식으로 그린다.
 // 항목 목록은 엔진이 준다(props.rs). 값을 바꾸면 바로 적용하고, 그 결과로 달라진 항목을 다시 받는다.
 import { el, invoke } from "./api.js";
+import { ask, isModalOpen } from "./dialogs.js";
 
+// 깔린 글꼴을 읽지 못했을 때만 쓰는 목록.
 const FONTS = ["맑은 고딕", "Pretendard", "나눔고딕", "나눔스퀘어", "굴림", "바탕", "Arial", "Segoe UI", "Impact"];
+
+// 이 컴퓨터에 깔린 글꼴. 한 번만 읽는다.
+let fontList = null;
+function installedFonts() {
+  fontList ??= invoke("font_list").then((list) => (list?.length ? list : FONTS)).catch(() => FONTS);
+  return fontList;
+}
+
+// OBS 글꼴 값의 flags: 굵게 1, 기울임 2, 밑줄 4, 취소선 8. 모양(style)은 굵게·기울임과 같이 움직인다.
+const FONT_STYLES = [["Regular", 0], ["Bold", 1], ["Italic", 2], ["Bold Italic", 3]];
 
 // OBS 는 색을 0xAABBGGRR 정수로 둔다.
 function colorToHex(value) {
@@ -54,7 +66,8 @@ export function createPropsForm({ load, update, click, onError }) {
     const active = document.activeElement;
     const name = root.contains(active) ? active.dataset.prop : null;
     const caret = name && "selectionStart" in active ? active.selectionStart : null;
-    root.replaceChildren(...dto.props.map(field));
+    // 보이지 않는 항목은 null 로 온다. 그대로 넘기면 "null" 이라는 글자가 찍히므로 걸러 낸다.
+    root.replaceChildren(...dto.props.map(field).filter(Boolean));
     if (!dto.props.some((p) => p.visible)) {
       root.append(el("p", { class: "hint", text: "바꿀 수 있는 설정이 없습니다." }));
     }
@@ -140,8 +153,40 @@ export function createPropsForm({ load, update, click, onError }) {
         return el("div", { class: "field" }, el("span", { text: `${p.label || p.name}${p.suffix ? ` (${p.suffix.trim()})` : ""}` }), control);
       }
 
-      case "info":
-        return el("p", { class: "note", text: [p.label, p.value].filter(Boolean).join(" ") });
+      case "info": {
+        // 플러그인이 경고·오류라고 알려 준 안내는 색으로 구별한다.
+        const tone = p.tone === "error" ? " is-error" : p.tone === "warning" ? " is-warning" : "";
+        const mark = p.tone === "error" ? "오류: " : p.tone === "warning" ? "주의: " : "";
+        return el("p", { class: `note${tone}`, role: p.tone ? "alert" : null, text: mark + [p.label, p.value].filter(Boolean).join(" ") });
+      }
+
+      case "frame_rate": {
+        // 값은 플러그인이 내놓은 보기 하나({option})이거나 직접 넣은 분수({numerator, denominator})다.
+        const now = p.value && typeof p.value === "object" ? p.value : {};
+        const options = p.options ?? [];
+        const custom = "__custom";
+        const select = el("select", { disabled: off, "data-prop": p.name },
+          options.map((o) => el("option", { value: String(o.value), text: o.label || String(o.value) })),
+          el("option", { value: custom, text: "직접 입력" }));
+        const num = el("input", { type: "number", min: 1, step: 1, value: now.numerator ?? 30, disabled: off, title: "분자(초당 프레임)" });
+        const den = el("input", { type: "number", min: 1, step: 1, value: now.denominator ?? 1, disabled: off, title: "분모" });
+        const fraction = el("div", { class: "path-row" }, num, el("span", { text: "/" }), den);
+        const isOption = typeof now.option === "string" && options.some((o) => o.value === now.option);
+        select.value = isOption ? now.option : custom;
+        fraction.hidden = isOption;
+        const send = () => {
+          if (select.value !== custom) return set(p.name, { option: select.value }, true);
+          const n = Math.max(1, Math.round(Number(num.value) || 30));
+          const d = Math.max(1, Math.round(Number(den.value) || 1));
+          set(p.name, { numerator: n, denominator: d }, true);
+        };
+        select.onchange = () => { fraction.hidden = select.value !== custom; send(); };
+        num.onchange = send;
+        den.onchange = send;
+        const range = (p.ranges ?? []).map(([a, b, c, d]) => `${+(a / (b || 1)).toFixed(2)}~${+(c / (d || 1)).toFixed(2)}`).join(", ");
+        return el("div", { class: "field" }, el("span", { text: p.label || p.name }), select, fraction,
+          range ? el("small", { class: "hint", text: `넣을 수 있는 범위: ${range} fps` }) : null);
+      }
 
       case "text": {
         const common = { value: p.value ?? "", disabled: off, spellcheck: false, "data-prop": p.name, oninput: (e) => set(p.name, e.target.value) };
@@ -156,7 +201,7 @@ export function createPropsForm({ load, update, click, onError }) {
           onclick: async () => {
             const picked = p.mode === "directory"
               ? await invoke("pick_folder", { title: p.label || "폴더 고르기" })
-              : await invoke("pick_file", { filter: p.filter || "", save: p.mode === "save", name: "", dir: null });
+              : await invoke("pick_file", { filter: p.filter || "", save: p.mode === "save", name: "", dir: p.default_path || null });
             if (picked) {
               input.value = picked;
               set(p.name, picked, true);
@@ -212,44 +257,96 @@ export function createPropsForm({ load, update, click, onError }) {
         const font = { face: "맑은 고딕", size: 64, flags: 0, style: "Regular", ...(p.value ?? {}) };
         const send = () => set(p.name, { ...font }, true);
         const id = `fonts-${p.name}`;
-        const flag = (bit, text) =>
-          el("label", { class: "check" },
-            el("input", { type: "checkbox", checked: !!(font.flags & bit), disabled: off, onchange: (e) => { font.flags = e.target.checked ? font.flags | bit : font.flags & ~bit; send(); } }),
-            text);
-        return el("fieldset", { class: "group" },
+        // 모양을 고르면 굵게·기울임이 따라 바뀌고, 굵게·기울임을 누르면 모양이 따라 바뀐다.
+        const style = el("select", { disabled: off, title: "글꼴 모양" }, FONT_STYLES.map(([name]) => el("option", { value: name, text: name })));
+        const syncStyle = () => { style.value = FONT_STYLES.find(([, bits]) => bits === (font.flags & 3))[0]; };
+        const boxes = {};
+        const flag = (bit, text) => {
+          boxes[bit] = el("input", {
+            type: "checkbox", checked: !!(font.flags & bit), disabled: off,
+            onchange: (e) => {
+              font.flags = e.target.checked ? font.flags | bit : font.flags & ~bit;
+              if (bit & 3) { syncStyle(); font.style = style.value; }
+              send();
+            },
+          });
+          return el("label", { class: "check" }, boxes[bit], text);
+        };
+        style.onchange = () => {
+          const bits = FONT_STYLES.find(([name]) => name === style.value)[1];
+          font.flags = (font.flags & ~3) | bits;
+          font.style = style.value;
+          boxes[1].checked = !!(bits & 1);
+          boxes[2].checked = !!(bits & 2);
+          send();
+        };
+        const names = el("datalist", { id });
+        installedFonts().then((list) => names.replaceChildren(...list.map((f) => el("option", { value: f }))));
+        const node = el("fieldset", { class: "group" },
           el("legend", { text: p.label || "글꼴" }),
           el("div", { class: "font-row" },
-            el("input", { type: "text", value: font.face, list: id, disabled: off, "data-prop": p.name, title: "글꼴 이름", onchange: (e) => { font.face = e.target.value; send(); } }),
+            el("input", { type: "text", value: font.face, list: id, disabled: off, "data-prop": p.name, title: "글꼴 이름(이 컴퓨터에 깔린 글꼴이 목록에 나옵니다)", onchange: (e) => { font.face = e.target.value; send(); } }),
             el("input", { type: "number", value: font.size, min: 8, max: 800, disabled: off, title: "글자 크기", onchange: (e) => { font.size = Math.max(8, Math.round(Number(e.target.value) || 64)); send(); } }),
           ),
-          el("datalist", { id }, FONTS.map((f) => el("option", { value: f }))),
-          el("div", { class: "row" }, flag(1, "굵게"), flag(2, "기울임")),
+          names,
+          el("label", { class: "field" }, el("span", { text: "모양" }), style),
+          el("div", { class: "row" }, flag(1, "굵게"), flag(2, "기울임"), flag(4, "밑줄"), flag(8, "취소선")),
         );
+        syncStyle();
+        return node;
       }
 
       case "editable_list": {
         const items = (Array.isArray(p.value) ? p.value : []).map((it) => ({ value: it.value, selected: false, hidden: !!it.hidden }));
         const send = () => set(p.name, items, true);
-        const add = el("button", {
-          class: "btn", type: "button", text: "추가", disabled: off,
-          onclick: async () => {
-            const picked = await invoke("pick_file", { filter: p.filter || "", save: false, name: "", dir: null });
-            if (picked) {
-              items.push({ value: picked, selected: false, hidden: false });
-              send();
-            }
-          },
-        });
+        const push = (value) => {
+          if (value === null || value === undefined || String(value).trim() === "") return;
+          items.push({ value: String(value), selected: false, hidden: false });
+          send();
+        };
+        // 종류에 따라 넣는 방법이 다르다: 글자 목록은 직접 적고, 파일 목록은 파일·폴더(·주소)를 고른다.
+        const files = p.mode !== "strings";
+        // 팝업 안에서 또 팝업을 열면 앞의 것이 닫히므로, 그때는 브라우저의 입력 창을 쓴다.
+        const typed = (title, start = "") => (isModalOpen() ? Promise.resolve(window.prompt(title, start)) : ask(title, "값", start));
+        const button = (text, run, title = "") => el("button", { class: "btn", type: "button", text, title, disabled: off, onclick: run });
+        const adders = files
+          ? [
+            button("파일 추가", async () => push(await invoke("pick_file", { filter: p.filter || "", save: false, name: "", dir: p.default_path || null }))),
+            button("폴더 추가", async () => push(await invoke("pick_folder", { title: p.label || "폴더 고르기" })), "폴더 안의 파일을 모두 씁니다"),
+            p.mode === "files_and_urls" ? button("주소 추가", async () => push(await typed("주소(URL)를 넣어 주세요", "https://"))) : null,
+          ]
+          : [button("추가", async () => push(await typed("넣을 값을 적어 주세요")))];
+        const move = (i, by) => {
+          const j = i + by;
+          if (j < 0 || j >= items.length) return;
+          [items[i], items[j]] = [items[j], items[i]];
+          send();
+        };
+        const editOne = async (i) => {
+          const it = items[i];
+          const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(String(it.value));
+          const next = files && !isUrl
+            ? await invoke("pick_file", { filter: p.filter || "", save: false, name: "", dir: String(it.value).replace(/[\\/][^\\/]*$/, "") || p.default_path || null })
+            : await typed("값 고치기", String(it.value));
+          if (next === null || next === undefined || String(next).trim() === "") return;
+          it.value = String(next);
+          send();
+        };
+        const mini = (text, title, run, disabled = false) =>
+          el("button", { class: "mini", type: "button", text, title, "aria-label": title, disabled: off || disabled, onclick: run });
         return el("fieldset", { class: "group" },
           el("legend", { text: p.label || p.name }),
           el("ul", { class: "items-edit" },
             items.map((it, i) =>
               el("li", {},
                 el("span", { class: "name", text: String(it.value), title: String(it.value) }),
-                el("button", { class: "mini", type: "button", text: "－", title: "빼기", disabled: off, onclick: () => { items.splice(i, 1); send(); } }),
+                mini("▲", "위로", () => move(i, -1), i === 0),
+                mini("▼", "아래로", () => move(i, 1), i === items.length - 1),
+                mini("✎", "고치기", () => editOne(i)),
+                mini("－", "빼기", () => { items.splice(i, 1); send(); }),
               )),
           ),
-          el("div", { class: "row row-gap" }, add),
+          el("div", { class: "row row-gap" }, adders),
         );
       }
 
@@ -272,5 +369,13 @@ export function createPropsForm({ load, update, click, onError }) {
     node: root,
     /** 모아 둔 값을 지금 보낸다. 양식을 닫기 전에 부른다. */
     flush,
+    /** 바깥에서 바꾼 결과(예: 기본값으로 되돌리기)를 양식에 다시 그린다. */
+    show: (dto) => {
+      pending = {};
+      clearTimeout(timer);
+      draw(dto);
+      shape = shapeOf(dto.props);
+      lastProps = dto.props;
+    },
   };
 }

@@ -33,6 +33,8 @@ pub(crate) struct Point {
     /// 그때 늘 켜져 있던 소리 장치. 되돌릴 때 건드리지 않는다.
     globals: Vec<String>,
     current: usize,
+    /// 플러그인이 맡긴 되돌리기. 있으면 위의 상태 대신 플러그인의 함수를 부른다.
+    action: Option<crate::frontend::UndoAction>,
 }
 
 unsafe extern "C" fn keep_all(_data: *mut c_void, _source: *mut obs::obs_source_t) -> bool {
@@ -62,6 +64,40 @@ fn is_scene_like(source: &Source) -> bool {
     matches!(source.id().as_str(), "scene" | "group")
 }
 
+/// 저장된 소스 하나에 든 필터 목록을 글로. 두 시점의 필터가 같은지 견줄 때 쓴다.
+fn filters_json(entry: &Data) -> String {
+    match entry.get_array("filters") {
+        Some(filters) if !filters.is_empty() => {
+            let holder = Data::new();
+            holder.set_array("filters", &filters);
+            holder.json()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 소스의 필터를 모두 떼고 저장된 모습대로 다시 건다. libobs 가 소스를 읽을 때와 같은 순서다.
+fn rebuild_filters(source: &Source, entry: &Data) {
+    for filter in crate::items::filters_of(source) {
+        unsafe { obs::obs_source_filter_remove(source.ptr(), filter.ptr()) };
+    }
+    // 뗀 필터가 다 지워져야 같은 uuid 로 다시 만들 수 있다.
+    drain_destroy_queue();
+    let Some(filters) = entry.get_array("filters") else {
+        return;
+    };
+    for idx in 0..filters.len() {
+        let Some(saved) = filters.item(idx) else {
+            continue;
+        };
+        // 소스를 만드는 일은 다른 소스와 같이 UI 스레드에서 한다.
+        let made = crate::ui::run_sync(|| unsafe { Source::from_owned(obs::obs_load_private_source(saved.as_ptr())) });
+        if let Some(filter) = made {
+            unsafe { obs::obs_source_filter_add(source.ptr(), filter.ptr()) };
+        }
+    }
+}
+
 impl Engine {
     fn capture(&self, label: &str) -> Option<Point> {
         let root = Data::new();
@@ -73,7 +109,35 @@ impl Engine {
             held: self.held.iter().map(Source::uuid).collect(),
             globals: global_uuids(),
             current: self.current,
+            action: None,
         })
+    }
+
+    /// 플러그인이 맡긴 되돌리기를 줄에 넣는다(OBS 의 `obs_frontend_add_undo_redo_action`).
+    pub(crate) fn push_plugin_undo(&mut self, action: crate::frontend::UndoAction) {
+        // 되풀이해도 되는 일(끌어서 값을 바꾸는 것)이 같은 이름으로 바로 이어지면 한 번으로 친다: 되돌릴 때는
+        // 처음 것의 "되돌리기"를, 다시 할 때는 마지막 것의 "다시 하기"를 쓴다(OBS 와 같다).
+        let action = match self.undo.last_mut().and_then(|p| p.action.as_mut()) {
+            Some(last) if self.redo.is_empty() => match last.absorb(action) {
+                None => return,
+                Some(action) => action,
+            },
+            _ => action,
+        };
+        self.undo.push(Point {
+            label: action.label.clone(),
+            json: String::new(),
+            scenes: Vec::new(),
+            held: Vec::new(),
+            globals: Vec::new(),
+            current: self.current,
+            action: Some(action),
+        });
+        if self.undo.len() > LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.last_mark = None;
     }
 
     /// 지금 상태를 되돌릴 지점으로 남긴다. 무언가를 바꾸기 **전에** 부른다.
@@ -114,6 +178,11 @@ impl Engine {
     pub fn undo(&mut self) -> anyhow::Result<()> {
         let point = self.undo.pop().ok_or_else(|| anyhow!("되돌릴 것이 없습니다."))?;
         self.last_mark = None;
+        if let Some(action) = &point.action {
+            action.run(true);
+            self.redo.push(point);
+            return Ok(());
+        }
         let now = self.capture(&point.label);
         match self.restore(&point) {
             Ok(()) => {
@@ -130,6 +199,11 @@ impl Engine {
     pub fn redo(&mut self) -> anyhow::Result<()> {
         let point = self.redo.pop().ok_or_else(|| anyhow!("다시 실행할 것이 없습니다."))?;
         self.last_mark = None;
+        if let Some(action) = &point.action {
+            action.run(false);
+            self.undo.push(point);
+            return Ok(());
+        }
         let now = self.capture(&point.label);
         match self.restore(&point) {
             Ok(()) => {
@@ -153,11 +227,17 @@ impl Engine {
         drain_destroy_queue();
 
         // 지금 있는 소스. 참조를 들고 있어야 장면을 다시 읽히는 동안 소스가 사라지지 않는다.
+        // 지금의 필터 모습도 같이 적어 둔다. 그때와 다를 때만 필터를 다시 만든다.
+        let mut now_filters: HashMap<String, String> = HashMap::new();
         let alive: Vec<Source> = saved_sources()
             .map(|arr| {
                 (0..arr.len())
                     .filter_map(|i| arr.item(i))
-                    .filter_map(|entry| Source::by_uuid(&entry.get_str("uuid")))
+                    .filter_map(|entry| {
+                        let source = Source::by_uuid(&entry.get_str("uuid"))?;
+                        now_filters.insert(source.uuid(), filters_json(&entry));
+                        Some(source)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -166,9 +246,13 @@ impl Engine {
 
         // 그리기 콜백이 곧 사라질 항목을 찾지 않게 한다.
         self.selected = 0;
+        self.edits.picked.clear();
+        self.edits.drag = None;
         {
             let mut state = self.shared.lock();
             state.item = 0;
+            state.items.clear();
+            state.band = None;
             state.guides.clear();
         }
 
@@ -204,13 +288,13 @@ impl Engine {
 
         let mut created: Vec<Source> = Vec::new();
         if !missing.is_empty() {
-            unsafe {
+            crate::ui::run_sync(|| unsafe {
                 obs::obs_load_sources(
                     missing.as_ptr(),
                     Some(on_loaded),
                     &mut created as *mut Vec<_> as *mut c_void,
                 );
-            }
+            });
         }
 
         // 묶음을 먼저, 그다음 장면을 그때 모습으로 다시 읽힌다.
@@ -231,6 +315,25 @@ impl Engine {
             if current.json() != settings.json() {
                 current.replace_with(&settings);
                 source.update(&settings);
+            }
+        }
+        // 필터(추가·삭제·순서·켜고 끄기·설정·이름)와 디인터레이스도 그때 모습으로 돌린다. 장면에 건 필터도 같다.
+        for (source, entry) in &existing {
+            let then = filters_json(entry);
+            if now_filters.get(&source.uuid()).map(String::as_str) != Some(then.as_str()) {
+                rebuild_filters(source, entry);
+            }
+            if !is_scene_like(source) {
+                unsafe {
+                    let mode = entry.get_int("deinterlace_mode") as obs::obs_deinterlace_mode;
+                    if obs::obs_source_get_deinterlace_mode(source.ptr()) != mode {
+                        obs::obs_source_set_deinterlace_mode(source.ptr(), mode);
+                    }
+                    let order = entry.get_int("deinterlace_field_order") as obs::obs_deinterlace_field_order;
+                    if obs::obs_source_get_deinterlace_field_order(source.ptr()) != order {
+                        obs::obs_source_set_deinterlace_field_order(source.ptr(), order);
+                    }
+                }
             }
         }
 

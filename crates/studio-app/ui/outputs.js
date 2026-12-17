@@ -1,49 +1,33 @@
-// 출력과 소리에 딸린 화면: 전환 설정, 장면별 전환, 통계 창, 출력 타이머,
-// 소리 소스의 추가 설정, 자동 장면 전환, 새 버전 확인.
+// 출력과 소리에 딸린 화면: 장면별 전환, 출력 타이머, 소리 소스의 추가 설정, 자동 장면 전환.
+// (전환 목록은 transitions.js, 통계 창은 stats.js, 믹서는 mixer.js.)
 import { $, el, invoke, listen } from "./api.js";
 import { openModal } from "./dialogs.js";
-import { createPropsForm } from "./forms.js";
-import { app, state, transitionKinds } from "./shared.js";
+import { holdFields } from "./mixer.js";
+import { app, state } from "./shared.js";
+import { openStats } from "./stats.js";
 
-// ── 전환 효과 설정 ───────────────────────────────────────────────────
+// ── 장면별 전환 ──────────────────────────────────────────────────────
+// 전환 목록과 전환 하나의 세부 설정은 transitions.js 가 맡는다.
 
-/** 전환 효과 하나의 세부 설정(스팅어 영상 파일 등)을 팝업으로 연다. */
-export function openTransitionProps(kind, name = "") {
-  const error = el("p", { class: "msg is-error" });
-  const form = createPropsForm({
-    load: () => invoke("transition_props", { kind }),
-    update: (patch) => invoke("transition_update", { kind, patch }),
-    click: () => invoke("transition_props", { kind }),
-    onError: (text) => {
-      error.textContent = text;
-    },
-  });
-  openModal({
-    title: name ? `전환 설정 · ${name}` : "전환 설정",
-    body: el("div", {}, form.node, error),
-    buttons: [{ label: "닫기", key: true }],
-    onClose: () => form.flush(),
-  });
-}
-
-/** 이 장면으로 넘어올 때만 쓰는 전환을 정한다. */
+/** 이 장면으로 넘어올 때만 쓰는 전환을 정한다. 전환은 이름으로 고른다(OBS 장면 모음과 같다). */
 export async function openSceneTransition(idx) {
   let now = null;
-  let kinds;
   try {
-    [now, kinds] = await Promise.all([invoke("scene_transition_get", { idx }), transitionKinds()]);
+    now = await invoke("scene_transition_get", { idx });
   } catch (e) {
     return app.fail(e);
   }
+  const list = state.snap.studio.transitions;
   const kind = el("select", {},
     el("option", { value: "", text: "기본 전환 그대로 쓰기" }),
-    kinds.map((k) => el("option", { value: k.id, text: k.name })),
+    list.map((t) => el("option", { value: t.name, text: t.name === t.kind_name ? t.name : `${t.name} · ${t.kind_name}` })),
   );
-  kind.value = now?.kind ?? "";
-  const ms = el("input", { type: "number", min: 0, max: 5000, step: 50, value: now?.ms ?? state.snap.transition.ms });
+  kind.value = now?.name ?? "";
+  const ms = el("input", { type: "number", min: 0, max: 20000, step: 50, value: now?.ms ?? state.snap.transition.ms });
   const error = el("p", { class: "msg is-error" });
   const sync = () => {
-    ms.disabled = !kind.value || kind.value === "cut_transition";
+    const picked = list.find((t) => t.name === kind.value);
+    ms.disabled = !picked || picked.kind === "cut_transition" || picked.fixed;
   };
   kind.addEventListener("change", sync);
   sync();
@@ -51,7 +35,7 @@ export async function openSceneTransition(idx) {
   openModal({
     title: `'${state.snap.scenes[idx]}' 장면 전환`,
     body: el("div", {},
-      el("p", { class: "note", text: "이 장면으로 넘어올 때만 다른 전환 효과를 씁니다. 스팅어처럼 영상 파일이 필요한 효과는 방송 화면 오른쪽 '장면 전환' 칸의 설정에서 먼저 맞춰 주세요." }),
+      el("p", { class: "note", text: "이 장면으로 넘어올 때만 다른 전환을 씁니다. 스팅어처럼 영상 파일이 필요한 전환은 방송 화면 오른쪽 '장면 전환' 칸에서 먼저 추가하고 설정해 주세요." }),
       el("label", { class: "field" }, el("span", { text: "전환 효과" }), kind),
       el("label", { class: "field" }, el("span", { text: "전환 시간(ms)" }), ms),
       error,
@@ -77,54 +61,7 @@ export async function openSceneTransition(idx) {
   });
 }
 
-// ── 통계 창 ──────────────────────────────────────────────────────────
-
-const n = (v) => Number(v) || 0;
-
-function share(part, total) {
-  const a = n(part);
-  const b = n(total);
-  return b > 0 ? `${a.toLocaleString()} / ${b.toLocaleString()} (${((a / b) * 100).toFixed(1)}%)` : a.toLocaleString();
-}
-
-const bad = (part, total) => n(total) > 0 && n(part) / n(total) > 0.01;
-
-const STAT_ROWS = [
-  ["초당 장수", (st) => `${n(st.fps).toFixed(1)} fps`],
-  ["CPU 사용", (st) => `${n(st.cpu).toFixed(1)} %`],
-  ["메모리", (st) => `${Math.round(n(st.memory_mb)).toLocaleString()} MB`],
-  ["평균 프레임 시간", (st) => `${n(st.frame_ms).toFixed(1)} ms`],
-  ["렌더 지연 프레임", (st) => share(st.lagged, st.rendered), (st) => bad(st.lagged, st.rendered)],
-  ["인코딩 누락 프레임", (st) => share(st.skipped, st.encoded), (st) => bad(st.skipped, st.encoded)],
-  ["네트워크 끊김 프레임", (st) => share(st.dropped, st.frames), (st) => bad(st.dropped, st.frames)],
-  ["송출 비트레이트", (st, s) => (s.streaming ? `${n(st.kbps).toLocaleString()} kbps` : "송출 안 함")],
-  ["남은 디스크", (st) => `${n(st.disk_free_gb).toFixed(1)} GB`, (st) => st.disk_free_gb != null && n(st.disk_free_gb) < 5],
-];
-
-function openStats() {
-  const grid = el("dl", { class: "stats" });
-  const draw = () => {
-    const s = state.snap;
-    if (!s) return;
-    grid.replaceChildren(
-      ...STAT_ROWS.flatMap(([label, text, warn]) => [
-        el("dt", { text: label }),
-        el("dd", { class: warn?.(s.stats) ? "is-bad" : "", text: text(s.stats, s) }),
-      ]),
-    );
-  };
-  draw();
-  const timer = setInterval(draw, 1000);
-  openModal({
-    title: "통계",
-    body: el("div", {},
-      grid,
-      el("p", { class: "hint", text: "렌더 지연은 그래픽 카드가, 인코딩 누락은 CPU·인코더가, 네트워크 끊김은 인터넷이 버거울 때 늘어납니다." }),
-    ),
-    buttons: [{ label: "닫기", key: true }],
-    onClose: () => clearInterval(timer),
-  });
-}
+// 통계 창은 stats.js 가 맡는다(단축키 "통계 초기화"도 거기서 받는다).
 
 // ── 출력 타이머 ──────────────────────────────────────────────────────
 
@@ -286,7 +223,6 @@ export function audioExtras(uuid, audio) {
       },
     }));
 
-  const key = state.prefs?.ptt_key;
   return [
     el("div", { class: "field" },
       el("span", { text: "좌우 균형" }),
@@ -301,11 +237,8 @@ export function audioExtras(uuid, audio) {
       el("div", { class: "tracks" }, boxes.map((box, i) => el("label", { class: "check" }, box, String(i + 1)))),
       el("small", { class: "hint", text: "송출과 녹화가 어느 트랙을 쓸지는 설정 화면에서 고릅니다." }),
     ),
-    el("label", { class: "check" },
-      el("input", { type: "checkbox", checked: !!audio.ptt, onchange: (e) => app.call("audio_ptt", { uuid, on: e.target.checked }) }),
-      "눌러서 말하기 (키를 누르는 동안만 소리가 나감)",
-    ),
-    el("p", { class: "hint row-gap", text: key ? `눌러서 말하기 키: ${key}` : "눌러서 말하기 키가 아직 없습니다. 설정 › 소리·단축키에서 정해 주세요." }),
+    // 눌러서 말하기·눌러서 음소거: 켜기, 지연, 이 소스만의 키(mixer.js).
+    ...holdFields(uuid),
   ];
 }
 
@@ -344,23 +277,6 @@ function onForeground(payload) {
   app.call("scene_select", { idx }).then(app.afterSelection);
 }
 
-// ── 새 버전 확인 ─────────────────────────────────────────────────────
-
-async function quietUpdateCheck() {
-  if (!state.prefs?.update_check) return;
-  try {
-    const found = await invoke("update_check");
-    if (found?.newer) {
-      app.say(`새 버전 ${found.latest} 이(가) 나왔습니다. 지금 버전은 ${found.current} 입니다.`, false, {
-        label: "받으러 가기",
-        run: () => invoke("open_url", { url: found.url }).catch(app.fail),
-      });
-    }
-  } catch {
-    // 조용히 확인하는 것이라 실패는 알리지 않는다.
-  }
-}
-
 // ── 그리기, 연결 ─────────────────────────────────────────────────────
 
 export function renderOutputs(s) {
@@ -372,14 +288,9 @@ export function renderOutputs(s) {
 export function initOutputs() {
   $("btn-stats").addEventListener("click", openStats);
   $("btn-timer").addEventListener("click", openTimer);
-  $("transition-props").addEventListener("click", () => {
-    const select = $("transition-kind");
-    if (select.value) openTransitionProps(select.value, select.selectedOptions[0]?.textContent ?? "");
-  });
   $("scene-trans").addEventListener("click", () => openSceneTransition(state.snap.current));
 
   setInterval(checkTimers, 1000);
   listen("foreground", (e) => onForeground(e.payload));
   syncAutoScene();
-  setTimeout(quietUpdateCheck, 5000);
 }

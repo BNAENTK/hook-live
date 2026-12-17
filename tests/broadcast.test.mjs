@@ -1,7 +1,7 @@
 // node --test tests/broadcast.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clock, inspectBroadcast, outputStatus } from "../crates/studio-app/ui/broadcast.js";
+import { clock, inspectBroadcast, outputStatus, offerTikTok, streamlabsOutput } from "../crates/studio-app/ui/broadcast.js";
 
 const prefs = { stream_video_kbps: 6000, stream_audio_kbps: 160 };
 const snap = {
@@ -11,6 +11,25 @@ const snap = {
 };
 const target = { name: "하나", server: "rtmp://127.0.0.1/live", enabled: true, has_key: true, layout: "main" };
 const portrait = { ...target, name: "둘", layout: "vertical" };
+
+test("플러그인이 준비되고 켜 둔 수동 대상이 없을 때만 기본 버튼으로 TikTok을 연다", () => {
+  assert.equal(offerTikTok(false, []), false);
+  assert.equal(offerTikTok(true, []), true);
+  assert.equal(offerTikTok(true, [{ ...target, enabled: false }]), true);
+  assert.equal(offerTikTok(true, [target]), false);
+});
+
+test("Streamlabs 송출 점검은 서버와 키를 요구하지 않고 기본 화면만 계산한다", () => {
+  const report = inspectBroadcast(snap, [{ name: "TikTok", enabled: true, streamlabs: true, layout: "main" }], prefs);
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.destinations[0].size, "1280×720");
+  assert.equal(report.kbps, 6160);
+  const active = { streaming: true, live: [{ id: "streamlabs-session", state: "live", kbps: 6000 }] };
+  assert.equal(streamlabsOutput(active).kbps, 6000);
+  assert.equal(outputStatus(active, [target, portrait]), "Streamlabs 송출 중");
+  active.live[0].state = "reconnecting";
+  assert.equal(outputStatus(active, [target]), "다시 연결 중");
+});
 
 test("대기 장면과 실제 출력, 방향별 업로드 예산을 구별한다", () => {
   const targets = [target, portrait, { ...target, enabled: false, has_key: false }];
@@ -24,9 +43,18 @@ test("대기 장면과 실제 출력, 방향별 업로드 예산을 구별한다
 
 test("대상 없음, 키 누락, 꺼진 세로 화면과 잘못된 서버를 차단한다", () => {
   assert.equal(inspectBroadcast(snap, [], prefs).errors.length, 1);
-  const bad = { ...portrait, server: "https://example.org", has_key: false };
+  const bad = { ...portrait, server: "ftp://example.org", has_key: false };
   const check = inspectBroadcast({ ...snap, vertical: null }, [bad], prefs);
   assert.equal(check.errors.length, 3);
+});
+
+test("SRT·RIST·WHIP 주소를 받고, 키가 필요 없는 방식은 키 없이 통과시킨다", () => {
+  for (const server of ["srt://127.0.0.1:9000", "rist://127.0.0.1:9000", "https://example.org/whip"]) {
+    const open = { ...target, server, has_key: false, needs_key: false };
+    assert.equal(inspectBroadcast(snap, [open], prefs).errors.length, 0, server);
+  }
+  const rtmp = { ...target, has_key: false, needs_key: true };
+  assert.equal(inspectBroadcast(snap, [rtmp], prefs).errors.length, 1);
 });
 
 test("음소거와 모니터 전용, 빈 화면은 경고만 표시한다", () => {

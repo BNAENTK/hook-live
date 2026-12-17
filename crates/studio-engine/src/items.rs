@@ -25,15 +25,48 @@ pub struct ItemDto {
     pub children: Vec<ChildDto>,
     /// 아래 화면과 섞는 방식(normal, additive, ...).
     pub blend: String,
+    /// 목록의 색 표시. OBS 와 같다: 0 없음, 1 직접 고른 색(`color`), 2~9 미리 정한 색 1~8.
+    pub color_preset: i64,
+    /// 직접 고른 색(`#aarrggbb`). 미리 정한 색을 쓰면 비어 있다.
+    pub color: String,
+    /// 묶음: 목록에서 접어 두었는지(OBS 와 같은 자리에 적어 둔다).
+    pub collapsed: bool,
 }
 
 #[derive(Serialize)]
 pub struct ChildDto {
+    /// 묶음 안에서의 번호.
     pub id: i64,
+    /// 장면 전체에서 이 항목을 가리키는 번호([`child_key`]). 항목을 받는 명령에 그대로 넘긴다.
+    pub key: i64,
     pub name: String,
     pub uuid: String,
     pub kind: String,
     pub visible: bool,
+    pub locked: bool,
+    pub video: bool,
+    pub audio: bool,
+    pub color_preset: i64,
+    pub color: String,
+}
+
+/// 묶음 안의 항목을 가리키는 번호. 항목 번호는 장면마다(묶음도 장면이다) 따로 세므로 묶음 번호를 위에 얹는다.
+/// 화면(JS)의 숫자도 2^53 까지는 정확하므로 그대로 오간다.
+pub(crate) fn child_key(group: i64, id: i64) -> i64 {
+    (group << 32) | (id & 0xffff_ffff)
+}
+
+/// [`child_key`] 를 (묶음 번호, 그 안의 번호)로 나눈다. 장면에 바로 놓인 항목이면 묶음 번호가 0 이다.
+pub(crate) fn split_key(key: i64) -> (i64, i64) {
+    (key >> 32, key & 0xffff_ffff)
+}
+
+/// 항목의 목록 색 표시: (종류, 직접 고른 색).
+pub(crate) unsafe fn color_of(item: *mut obs::obs_sceneitem_t) -> (i64, String) {
+    match Data::from_owned(obs::obs_sceneitem_get_private_settings(item)) {
+        Some(private) => (private.get_int("color-preset"), private.get_str("color")),
+        None => (0, String::new()),
+    }
 }
 
 /// 묶음 안에 든 항목들. 맨 아래 것부터 나온다.
@@ -163,14 +196,50 @@ pub(crate) unsafe fn place(
     obs::obs_sceneitem_set_info2(item, &info);
 }
 
-pub(crate) unsafe fn box_dto(item: *mut obs::obs_sceneitem_t) -> BoxDto {
+/// 항목이 묶음 안에 있으면 그 묶음의 좌표를 캔버스 좌표로 바꾸는 변환. 장면에 바로 놓인 항목이면 `None`.
+pub(crate) unsafe fn outer_of(scene: &Source, item: *mut obs::obs_sceneitem_t) -> Option<M4> {
+    let ptr = obs::obs_scene_from_source(scene.ptr());
+    if ptr.is_null() {
+        return None;
+    }
+    let group = obs::obs_sceneitem_get_group(ptr, item);
+    if group.is_null() {
+        return None;
+    }
+    let mut m = M4::default();
+    obs::obs_sceneitem_get_draw_transform(group, m.as_obs());
+    Some(m)
+}
+
+/// 항목의 네모를 캔버스 좌표로. 묶음 안의 항목은 묶음의 자리·크기·회전까지 곱한다.
+pub(crate) unsafe fn canvas_box(scene: &Source, item: *mut obs::obs_sceneitem_t) -> M4 {
     let m = box_of(item);
+    match outer_of(scene, item) {
+        Some(outer) => m.then(&outer),
+        None => m,
+    }
+}
+
+/// 이 장면에서 항목을 가리키는 번호. 묶음 안의 항목이면 [`child_key`] 다.
+pub(crate) unsafe fn key_of(scene: &Source, item: *mut obs::obs_sceneitem_t) -> i64 {
+    let id = obs::obs_sceneitem_get_id(item);
+    let ptr = obs::obs_scene_from_source(scene.ptr());
+    let group = if ptr.is_null() { std::ptr::null_mut() } else { obs::obs_sceneitem_get_group(ptr, item) };
+    if group.is_null() {
+        id
+    } else {
+        child_key(obs::obs_sceneitem_get_id(group), id)
+    }
+}
+
+pub(crate) unsafe fn box_dto(scene: &Source, item: *mut obs::obs_sceneitem_t) -> BoxDto {
+    let m = canvas_box(scene, item);
     let corner = |x, y| {
         let (cx, cy) = m.apply(x, y);
         [cx, cy]
     };
     BoxDto {
-        id: obs::obs_sceneitem_get_id(item),
+        id: key_of(scene, item),
         corners: [
             corner(0.0, 0.0),
             corner(1.0, 0.0),
@@ -181,13 +250,33 @@ pub(crate) unsafe fn box_dto(item: *mut obs::obs_sceneitem_t) -> BoxDto {
     }
 }
 
-/// 네모의 가운데가 `target` 에 오도록 옮긴다.
-pub(crate) unsafe fn recentre(item: *mut obs::obs_sceneitem_t, target: (f32, f32)) {
-    let centre = box_of(item).apply(0.5, 0.5);
+/// 항목을 캔버스에서 잰 거리 `(dx, dy)` 만큼 옮긴다. 묶음 안의 항목이면 묶음 안쪽 거리로 바꿔서 옮긴다.
+pub(crate) unsafe fn shift_canvas(scene: &Source, item: *mut obs::obs_sceneitem_t, dx: f32, dy: f32) {
+    let (dx, dy) = match outer_of(scene, item) {
+        Some(outer) => outer.unturn(dx, dy).unwrap_or((dx, dy)),
+        None => (dx, dy),
+    };
+    if !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
     let mut info = info_of(item);
     let (px, py) = xy(&info.pos);
-    info.pos = v2(px + target.0 - centre.0, py + target.1 - centre.1);
+    info.pos = v2(px + dx, py + dy);
     obs::obs_sceneitem_set_info2(item, &info);
+}
+
+/// 네모의 가운데가 캔버스의 `target` 에 오도록 옮긴다.
+pub(crate) unsafe fn recentre(scene: &Source, item: *mut obs::obs_sceneitem_t, target: (f32, f32)) {
+    let centre = canvas_box(scene, item).apply(0.5, 0.5);
+    shift_canvas(scene, item, target.0 - centre.0, target.1 - centre.1);
+}
+
+/// 캔버스 좌표의 점을 항목이 든 장면(묶음이면 묶음 안쪽)의 좌표로 바꾼다.
+pub(crate) unsafe fn to_local(scene: &Source, item: *mut obs::obs_sceneitem_t, x: f32, y: f32) -> (f32, f32) {
+    match outer_of(scene, item) {
+        Some(outer) => outer.invert(x, y).unwrap_or((x, y)),
+        None => (x, y),
+    }
 }
 
 unsafe extern "C" fn collect_filter(
@@ -200,7 +289,7 @@ unsafe extern "C" fn collect_filter(
     }
 }
 
-fn filters_of(source: &Source) -> Vec<Source> {
+pub(crate) fn filters_of(source: &Source) -> Vec<Source> {
     let mut out: Vec<Source> = Vec::new();
     unsafe {
         obs::obs_source_enum_filters(
@@ -212,6 +301,27 @@ fn filters_of(source: &Source) -> Vec<Source> {
     out
 }
 
+/// 장면에서 번호로 항목을 찾는다. 묶음 안의 항목([`child_key`])도 찾는다. 없으면 null.
+pub(crate) unsafe fn find_item(scene: &Source, key: i64) -> *mut obs::obs_sceneitem_t {
+    let ptr = obs::obs_scene_from_source(scene.ptr());
+    if ptr.is_null() || key <= 0 {
+        return std::ptr::null_mut();
+    }
+    let (group, own) = split_key(key);
+    if group == 0 {
+        return obs::obs_scene_find_sceneitem_by_id(ptr, own);
+    }
+    let holder = obs::obs_scene_find_sceneitem_by_id(ptr, group);
+    if holder.is_null() || !obs::obs_sceneitem_is_group(holder) {
+        return std::ptr::null_mut();
+    }
+    let inner = obs::obs_sceneitem_group_get_scene(holder);
+    if inner.is_null() {
+        return std::ptr::null_mut();
+    }
+    obs::obs_scene_find_sceneitem_by_id(inner, own)
+}
+
 impl Engine {
     pub(crate) fn edit_scene_or_err(&self) -> anyhow::Result<Source> {
         self.edit_scene()
@@ -219,16 +329,10 @@ impl Engine {
     }
 
     /// 편집 중인 장면에서 항목을 찾는다. 돌려준 장면을 들고 있는 동안 포인터가 유효하다.
+    /// 묶음 안의 항목은 [`child_key`] 로 찾는다.
     pub(crate) fn item(&self, id: i64) -> anyhow::Result<(Source, *mut obs::obs_sceneitem_t)> {
         let scene = self.edit_scene_or_err()?;
-        let item = unsafe {
-            let ptr = obs::obs_scene_from_source(scene.ptr());
-            if ptr.is_null() {
-                std::ptr::null_mut()
-            } else {
-                obs::obs_scene_find_sceneitem_by_id(ptr, id)
-            }
-        };
+        let item = unsafe { find_item(&scene, id) };
         if item.is_null() {
             bail!("그 소스는 이 장면에 없습니다.");
         }
@@ -244,22 +348,32 @@ impl Engine {
             .into_iter()
             .filter_map(|item| unsafe {
                 let source = Source::from_borrowed(obs::obs_sceneitem_get_source(item))?;
+                let group_id = obs::obs_sceneitem_get_id(item);
                 let mut children: Vec<ChildDto> = group_items(item)
                     .into_iter()
                     .filter_map(|child| {
                         let source = Source::from_borrowed(obs::obs_sceneitem_get_source(child))?;
+                        let id = obs::obs_sceneitem_get_id(child);
+                        let (color_preset, color) = color_of(child);
                         Some(ChildDto {
-                            id: obs::obs_sceneitem_get_id(child),
+                            id,
+                            key: child_key(group_id, id),
                             name: source.name(),
                             uuid: source.uuid(),
                             kind: source.kind(),
                             visible: obs::obs_sceneitem_visible(child),
+                            locked: obs::obs_sceneitem_locked(child),
+                            video: source.has_video(),
+                            audio: source.has_audio(),
+                            color_preset,
+                            color,
                         })
                     })
                     .collect();
                 children.reverse();
+                let (color_preset, color) = color_of(item);
                 Some(ItemDto {
-                    id: obs::obs_sceneitem_get_id(item),
+                    id: group_id,
                     name: source.name(),
                     uuid: source.uuid(),
                     kind: source.kind(),
@@ -270,6 +384,10 @@ impl Engine {
                     group: obs::obs_sceneitem_is_group(item),
                     children,
                     blend: crate::edit::blend_name(obs::obs_sceneitem_get_blending_mode(item)).to_string(),
+                    color_preset,
+                    color,
+                    collapsed: Data::from_owned(obs::obs_sceneitem_get_private_settings(item))
+                        .is_some_and(|private| private.get_bool("collapsed")),
                 })
             })
             .collect();
@@ -348,10 +466,7 @@ impl Engine {
 
     pub fn remove_item(&mut self, id: i64) -> anyhow::Result<()> {
         // 그리기 콜백이 이 항목을 더 찾지 않게 먼저 고른 것을 푼다.
-        if self.selected == id {
-            self.selected = 0;
-            self.sync_shared();
-        }
+        self.forget_selected(id);
         let (_scene, item) = self.item(id)?;
         unsafe {
             // 가로 화면에서 지우면 세로 짝에서도 같이 지운다. 남겨 두면 어디에도 안 보이는데
@@ -420,50 +535,40 @@ impl Engine {
         Ok(())
     }
 
-    /// 항목을 고른다. 0 이면 고른 것을 푼다.
+    /// 항목 하나만 고른다. 0 이면 고른 것을 푼다.
     pub fn select_item(&mut self, id: i64) -> Option<BoxDto> {
         let found = if id == 0 { None } else { self.item(id).ok() };
         self.selected = if found.is_some() { id } else { 0 };
+        self.pick_many(if found.is_some() { vec![id] } else { Vec::new() });
         self.sync_shared();
-        found.map(|(_scene, item)| unsafe { box_dto(item) })
+        found.map(|(scene, item)| unsafe { box_dto(&scene, item) })
     }
 
-    /// 캔버스 좌표 `(x, y)` 에 있는 맨 위 항목을 고른다. 잠근 것과 숨긴 것은 건너뛴다.
+    /// 캔버스 좌표 `(x, y)` 에 있는 맨 위 항목 하나를 고른다. 잠근 것과 숨긴 것은 건너뛴다.
     pub fn pick(&mut self, x: f32, y: f32) -> Option<BoxDto> {
-        let scene = self.edit_scene()?;
-        let hit = items_of(&scene).into_iter().rev().find(|&item| unsafe {
-            if !obs::obs_sceneitem_visible(item) || obs::obs_sceneitem_locked(item) {
-                return false;
-            }
-            match box_of(item).invert(x, y) {
-                Some((u, v)) => (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v),
-                None => false,
-            }
-        });
-        self.selected = hit.map_or(0, |item| unsafe { obs::obs_sceneitem_get_id(item) });
-        self.sync_shared();
-        hit.map(|item| unsafe { box_dto(item) })
+        let picked = self.pick_with(x, y, "replace");
+        picked.boxes.into_iter().find(|b| b.id == picked.primary)
     }
 
     pub fn item_box(&self, id: i64) -> anyhow::Result<BoxDto> {
-        let (_scene, item) = self.item(id)?;
-        Ok(unsafe { box_dto(item) })
+        let (scene, item) = self.item(id)?;
+        Ok(unsafe { box_dto(&scene, item) })
     }
 
     /// 캔버스 좌표로 `(dx, dy)` 만큼 옮긴다.
     pub fn move_item(&mut self, id: i64, dx: f32, dy: f32) -> anyhow::Result<BoxDto> {
-        let (_scene, item) = self.item(id)?;
+        let (scene, item) = self.item(id)?;
         unsafe {
-            let mut info = info_of(item);
-            let (px, py) = xy(&info.pos);
-            info.pos = v2(px + dx, py + dy);
-            obs::obs_sceneitem_set_info2(item, &info);
-            Ok(box_dto(item))
+            shift_canvas(&scene, item, dx, dy);
+            Ok(box_dto(&scene, item))
         }
     }
 
     /// 손잡이 `(hx, hy)`(네모 안의 0, 0.5, 1 좌표)를 캔버스 좌표 `(px, py)` 로 끌어 크기를 바꾼다.
-    /// 맞은편은 제자리에 둔다. 모서리 손잡이는 `free` 가 아니면 비율을 지킨다.
+    /// 맞은편은 제자리에 둔다.
+    ///
+    /// 비율은 OBS 와 같게 다룬다. 틀(경계 상자)이 없는 항목은 모서리를 끌 때 비율을 지키고 `shift` 를
+    /// 누르면 자유롭게 늘린다. 틀이 있는 항목은 반대로 `shift` 를 눌렀을 때만 소스의 비율에 맞춘다.
     pub fn resize_item(
         &mut self,
         id: i64,
@@ -471,10 +576,53 @@ impl Engine {
         hy: f32,
         px: f32,
         py: f32,
-        free: bool,
+        shift: bool,
     ) -> anyhow::Result<BoxDto> {
-        let (_scene, item) = self.item(id)?;
+        self.resize_item_snap(id, hx, hy, px, py, shift, &crate::geom::SnapOpts::off())
+    }
+
+    /// [`Engine::resize_item`] 과 같되, 끄는 가장자리를 화면 가장자리·가운데나 다른 소스에 붙인다.
+    /// 돌려놓은 항목은 가장자리가 비스듬해서 붙이지 않는다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_item_snap(
+        &mut self,
+        id: i64,
+        hx: f32,
+        hy: f32,
+        px: f32,
+        py: f32,
+        shift: bool,
+        snap: &crate::geom::SnapOpts,
+    ) -> anyhow::Result<BoxDto> {
+        let (cw, ch) = self.canvas_size(self.layout);
+        let (scene, item) = self.item(id)?;
+        let mut guides: Vec<(bool, f32)> = Vec::new();
+        let (mut px, mut py) = (px, py);
         unsafe {
+            let upright = canvas_box(&scene, item);
+            let straight = upright.x[1].abs() < 1e-3 && upright.y[0].abs() < 1e-3;
+            if straight && snap.distance > 0.0 {
+                let others = self.other_rects(&scene, &[id]);
+                let found = crate::geom::snap_point(
+                    (px, py),
+                    (hx != 0.5, hy != 0.5),
+                    (cw as f32, ch as f32),
+                    &others,
+                    snap,
+                );
+                px += found.dx;
+                py += found.dy;
+                guides = found.guides;
+            }
+        }
+        self.shared.lock().guides = guides;
+        let free = unsafe {
+            let bounded = obs::obs_sceneitem_get_bounds_type(item) != obs::obs_bounds_type_OBS_BOUNDS_NONE;
+            if bounded { !shift } else { shift }
+        };
+        unsafe {
+            // 묶음 안의 항목은 묶음 안쪽 좌표로 셈한다.
+            let (px, py) = to_local(&scene, item, px, py);
             let m = box_of(item);
             let (ax, ay) = (1.0 - hx, 1.0 - hy);
             let anchor = m.apply(ax, ay);
@@ -486,7 +634,7 @@ impl Engine {
             let w0 = ux.hypot(uy);
             let h0 = vx.hypot(vy);
             if w0 < 1e-3 || h0 < 1e-3 {
-                return Ok(box_dto(item));
+                return Ok(box_dto(&scene, item));
             }
             ux /= w0;
             uy /= w0;
@@ -494,17 +642,27 @@ impl Engine {
             vy /= h0;
             let (dx, dy) = (px - anchor.0, py - anchor.1);
             let (sx, sy) = (hx - ax, hy - ay);
-            let mut w1 = if sx != 0.0 { (dx * ux + dy * uy) * sx } else { w0 };
-            let mut h1 = if sy != 0.0 { (dx * vx + dy * vy) * sy } else { h0 };
-            w1 = w1.max(8.0);
-            h1 = h1.max(8.0);
-            if sx != 0.0 && sy != 0.0 && !free {
-                let factor = (w1 / w0).max(h1 / h0);
-                w1 = w0 * factor;
-                h1 = h0 * factor;
-            }
-
             let mut info = info_of(item);
+            // 지킬 비율: 틀이 없으면 지금 네모의 비율, 틀이 있으면 소스(자른 뒤)의 비율.
+            let aspect = if free {
+                None
+            } else if info.bounds_type == obs::obs_bounds_type_OBS_BOUNDS_NONE {
+                Some(w0 / h0)
+            } else {
+                let source = obs::obs_sceneitem_get_source(item);
+                let mut crop: obs::obs_sceneitem_crop = std::mem::zeroed();
+                obs::obs_sceneitem_get_crop(item, &mut crop);
+                let sw = obs::obs_source_get_width(source) as i32 - crop.left - crop.right;
+                let sh = obs::obs_source_get_height(source) as i32 - crop.top - crop.bottom;
+                (sw > 0 && sh > 0).then(|| sw as f32 / sh as f32)
+            };
+            let (w1, h1) = crate::geom::stretch(
+                (w0, h0),
+                (dx * ux + dy * uy, dx * vx + dy * vy),
+                (sx, sy),
+                aspect,
+            );
+
             let (rx, ry) = (w1 / w0, h1 / h0);
             if info.bounds_type == obs::obs_bounds_type_OBS_BOUNDS_NONE {
                 let (scale_x, scale_y) = xy(&info.scale);
@@ -520,7 +678,7 @@ impl Engine {
                 anchor.1 + (fx - ax) * w1 * uy + (fy - ay) * h1 * vy,
             );
             obs::obs_sceneitem_set_info2(item, &info);
-            Ok(box_dto(item))
+            Ok(box_dto(&scene, item))
         }
     }
 
@@ -533,8 +691,9 @@ impl Engine {
         px: f32,
         py: f32,
     ) -> anyhow::Result<BoxDto> {
-        let (_scene, item) = self.item(id)?;
+        let (scene, item) = self.item(id)?;
         unsafe {
+            let (px, py) = to_local(&scene, item, px, py);
             let m = box_of(item);
             let mut draw = M4::default();
             obs::obs_sceneitem_get_draw_transform(item, draw.as_obs());
@@ -549,7 +708,7 @@ impl Engine {
             let w0 = ux.hypot(uy);
             let h0 = vx.hypot(vy);
             if w0 < 1e-3 || h0 < 1e-3 || eff_x < 1e-6 || eff_y < 1e-6 {
-                return Ok(box_dto(item));
+                return Ok(box_dto(&scene, item));
             }
             ux /= w0;
             uy /= w0;
@@ -597,19 +756,76 @@ impl Engine {
             }
             obs::obs_sceneitem_set_crop(item, &crop);
             obs::obs_sceneitem_set_info2(item, &info);
-            Ok(box_dto(item))
+            Ok(box_dto(&scene, item))
         }
     }
 
     /// `how`: fit(화면에 맞춤), fill(화면 채움), stretch(늘려 채움), center(가운데로),
-    /// rotate(90도 돌리기), reset(처음 상태로)
+    /// center_h·center_v(가로·세로만 가운데로), rotate·rot_cw(시계 방향 90도), rot_ccw(반시계 90도),
+    /// rot_180(180도), flip_h·flip_v(좌우·상하 뒤집기), reset(처음 상태로)
     pub fn arrange_item(&mut self, id: i64, how: &str) -> anyhow::Result<BoxDto> {
         let (cw, ch) = self.canvas_size(self.layout);
         let (cw, ch) = (cw as f32, ch as f32);
-        let (_scene, item) = self.item(id)?;
+        let (scene, item) = self.item(id)?;
+        // 묶음 안의 항목은 묶음의 크기가 "화면"이다(OBS 도 묶음 안에서는 묶음을 기준으로 맞춘다).
+        let (cw, ch) = unsafe {
+            let ptr = obs::obs_scene_from_source(scene.ptr());
+            let group = if ptr.is_null() { std::ptr::null_mut() } else { obs::obs_sceneitem_get_group(ptr, item) };
+            if group.is_null() {
+                (cw, ch)
+            } else {
+                let source = obs::obs_sceneitem_get_source(group);
+                (
+                    (obs::obs_source_get_width(source) as f32).max(1.0),
+                    (obs::obs_source_get_height(source) as f32).max(1.0),
+                )
+            }
+        };
+        let child = split_key(id).0 != 0;
         unsafe {
             let mut info = info_of(item);
+            // 돌리거나 뒤집은 뒤에도 항목을 감싸는 반듯한 네모의 왼쪽 위가 제자리에 있게 한다(OBS 와 같다).
+            let corner = |item: *mut obs::obs_sceneitem_t| {
+                let m = canvas_box(&scene, item);
+                let pts = [m.apply(0.0, 0.0), m.apply(1.0, 0.0), m.apply(1.0, 1.0), m.apply(0.0, 1.0)];
+                crate::geom::Rect::around(&pts).map_or((0.0, 0.0), |r| (r.l, r.t))
+            };
+            let settle = |item: *mut obs::obs_sceneitem_t, info: &obs::obs_transform_info, before: (f32, f32)| {
+                obs::obs_sceneitem_set_info2(item, info);
+                let now = corner(item);
+                shift_canvas(&scene, item, before.0 - now.0, before.1 - now.1);
+            };
             match how {
+                "rot_cw" | "rot_ccw" | "rot_180" => {
+                    let before = corner(item);
+                    let by = match how {
+                        "rot_cw" => 90.0,
+                        "rot_ccw" => -90.0,
+                        _ => 180.0,
+                    };
+                    info.rot = (info.rot + by).rem_euclid(360.0);
+                    settle(item, &info, before);
+                }
+                "flip_h" | "flip_v" => {
+                    let before = corner(item);
+                    let (sx, sy) = xy(&info.scale);
+                    info.scale = if how == "flip_h" { v2(-sx, sy) } else { v2(sx, -sy) };
+                    settle(item, &info, before);
+                }
+                "center_h" | "center_v" if !child => {
+                    let centre = canvas_box(&scene, item).apply(0.5, 0.5);
+                    let target = if how == "center_h" { (cw / 2.0, centre.1) } else { (centre.0, ch / 2.0) };
+                    recentre(&scene, item, target);
+                }
+                "center" | "center_h" | "center_v" if child => {
+                    // 묶음 안쪽 좌표에서 가운데를 맞춘다.
+                    let centre = box_of(item).apply(0.5, 0.5);
+                    let (px, py) = xy(&info.pos);
+                    let dx = if how == "center_v" { 0.0 } else { cw / 2.0 - centre.0 };
+                    let dy = if how == "center_h" { 0.0 } else { ch / 2.0 - centre.1 };
+                    info.pos = v2(px + dx, py + dy);
+                    obs::obs_sceneitem_set_info2(item, &info);
+                }
                 "fit" | "fill" | "stretch" => {
                     info.pos = v2(0.0, 0.0);
                     info.rot = 0.0;
@@ -623,12 +839,12 @@ impl Engine {
                     info.bounds = v2(cw, ch);
                     obs::obs_sceneitem_set_info2(item, &info);
                 }
-                "center" => recentre(item, (cw / 2.0, ch / 2.0)),
+                "center" => recentre(&scene, item, (cw / 2.0, ch / 2.0)),
                 "rotate" => {
-                    let centre = box_of(item).apply(0.5, 0.5);
+                    let centre = canvas_box(&scene, item).apply(0.5, 0.5);
                     info.rot = (info.rot + 90.0) % 360.0;
                     obs::obs_sceneitem_set_info2(item, &info);
-                    recentre(item, centre);
+                    recentre(&scene, item, centre);
                 }
                 "reset" => {
                     info.pos = v2(0.0, 0.0);
@@ -642,7 +858,7 @@ impl Engine {
                 }
                 _ => bail!("배치 방법을 알 수 없습니다."),
             }
-            Ok(box_dto(item))
+            Ok(box_dto(&scene, item))
         }
     }
 
@@ -775,7 +991,7 @@ pub(crate) fn source_by_uuid(uuid: &str) -> anyhow::Result<Source> {
     Source::by_uuid(uuid).ok_or_else(|| anyhow!("그 소스를 찾지 못했습니다."))
 }
 
-fn find_filter(source: &Source, uuid: &str) -> anyhow::Result<Source> {
+pub(crate) fn find_filter(source: &Source, uuid: &str) -> anyhow::Result<Source> {
     filters_of(source)
         .into_iter()
         .find(|f| f.uuid() == uuid)

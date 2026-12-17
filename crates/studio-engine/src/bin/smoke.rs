@@ -25,6 +25,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--edit") {
         return edit_check();
     }
+    if std::env::args().nth(1).as_deref() == Some("--more") {
+        return more_check();
+    }
     let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(3);
     let dir = std::env::temp_dir().join("hook-live-smoke");
     std::fs::create_dir_all(&dir)?;
@@ -105,6 +108,245 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `smoke --more [rtmp 포트]` : 고급 출력 설정을 화면 없이 확인한다. 인코더 열거와 설정 항목, 녹화 형식 전부,
+/// 파일 이름 형식, 일시 정지·나누기·챕터, 사용자 지정 FFmpeg 출력, 분수 fps 와 출력 크기, x264 부하 시험.
+/// 포트를 주면 그 포트의 로컬 RTMP 수신기로 대역폭 시험과 네트워크 설정을 먹인 송출도 해 본다.
+/// 사용자의 장면·장치·송출 설정은 읽지 않고, 파일은 임시 폴더에 쓰고 끝나면 지운다.
+fn more_check() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("hook-more-check-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    // 중간에 실패해도 시험 파일은 남기지 않는다.
+    let result = more_run(&dir);
+    if std::env::var_os("SMOKE_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        println!("시험 파일을 남겼다: {}", dir.display());
+    }
+    result
+}
+
+fn more_run(dir: &std::path::Path) -> anyhow::Result<()> {
+    use studio_engine::more::{self, EncoderPick, FfmpegOut, Network, RecordFile, ScaleFilter, SplitMode, TargetMore};
+    use studio_engine::{OutputMore, StartOptions, VideoMore};
+
+    let dir = dir.to_path_buf();
+    // 켤 때만 정할 수 있는 값: 59.94fps, 출력 크기 줄이기, 44.1kHz.
+    let options = StartOptions {
+        video: VideoMore { out_width: 1280, out_height: 720, fps_num: 60_000, fps_den: 1001, ..VideoMore::default() },
+        sample_rate: 44_100,
+        speakers: "stereo".into(),
+        // `SMOKE_OPENGL` 을 주면 OpenGL 렌더러로 같은 확인을 돌린다.
+        opengl: std::env::var_os("SMOKE_OPENGL").is_some(),
+    };
+    let canvas = VideoSpec { width: 1920, height: 1080, fps: 60 };
+    let mut e = Engine::start_with(canvas, &dir, &options)?;
+    e.add_scene("Test")?;
+    e.add_source("color_source", "Color", Some(&json!({ "width": 1920, "height": 1080, "color": 0xff704020u32 })))?;
+    println!("OpenGL 렌더러 파일 있음: {}", more::opengl_available());
+
+    // 인코더 열거와 설정 항목.
+    let encoders = more::encoders();
+    for enc in &encoders {
+        let form = more::encoder_form(&enc.id, &json!({}));
+        let shown = match &form {
+            Ok(form) => format!("항목 {}개 {:?}", form.props.len(), form.props.iter().take(6).map(|p| p.name.clone()).collect::<Vec<_>>()),
+            Err(e) => format!("설정 항목을 읽지 못함: {e:#}"),
+        };
+        println!("{} {} [{}] {} / {shown}", if enc.video { "영상" } else { "소리" }, enc.id, enc.codec, enc.name);
+    }
+    anyhow::ensure!(encoders.iter().any(|x| x.id == "obs_x264" && x.video && x.codec == "h264"));
+    anyhow::ensure!(encoders.iter().any(|x| x.id == "ffmpeg_aac" && !x.video));
+    let seed = more::encoder_seed("obs_x264", &EncodeSettings::simple(6000, 160, false));
+    println!("x264 간단 설정을 옮긴 값 {seed}");
+    anyhow::ensure!(seed["bitrate"] == 6000);
+    let form = more::encoder_form("obs_x264", &json!({ "bitrate": 3210, "rate_control": "CRF" }))?;
+    anyhow::ensure!(form.settings["bitrate"] == 3210 && form.settings["rate_control"] == "CRF");
+    println!("그래픽 카드 인코더 {:?}", more::hardware_encoders());
+
+    // 형식, 네트워크, 송출 코덱, 파일 이름.
+    let containers = more::containers();
+    println!("녹화 형식 {:?}", containers.iter().map(|c| c.id).collect::<Vec<_>>());
+    let (ips, families) = more::network_choices();
+    println!("바인드 IP {}개 / IP 계열 {:?}", ips.len(), families.iter().map(|f| f.value.clone()).collect::<Vec<_>>());
+    for server in ["rtmp://a/live", "srt://a:1", "rist://a:1", "https://a/whip", "https://a/live.m3u8"] {
+        println!("{server} 가 받는 코덱 {:?}", more::stream_codecs(server));
+    }
+    let name = more::file_name("%CCYY-%MM-%DD %hh-%mm-%ss", "mkv", true);
+    println!("파일 이름 {name}");
+    anyhow::ensure!(name.ends_with(".mkv") && !name.contains(' ') && !name.contains('%'));
+    anyhow::ensure!(more::file_name("a %CCYY", "mp4", false).starts_with("a 20"));
+
+    // 형식마다 1초씩 녹화한다. x264 에 따로 정한 설정과 출력 크기 다시 맞추기, 소리 트랙 이름을 같이 먹인다.
+    let simple = EncodeSettings::simple(3000, 128, false);
+    let pick = EncoderPick {
+        id: "obs_x264".into(),
+        settings: json!({ "rate_control": "CRF", "crf": 30, "preset": "ultrafast", "keyint_sec": 1 }),
+        width: 640,
+        height: 360,
+        filter: ScaleFilter::Area,
+    };
+    for c in &containers {
+        let file = RecordFile { container: c.id.into(), split: SplitMode::Manual, ..RecordFile::default() };
+        let more = OutputMore {
+            record: pick.clone(),
+            track_names: vec!["마이크".into()],
+            track_kbps: vec![96],
+            file,
+            ..OutputMore::default()
+        };
+        e.set_output_more(more);
+        let path = dir.join(format!("{}.{}", c.id, c.ext));
+        e.record_layout(&path, "mkv", simple, Layout::Main, RecordOptions::default())?;
+        let state = e.record_state();
+        std::thread::sleep(Duration::from_millis(1200));
+        if state.can_chapter {
+            e.add_chapter("둘째 장")?;
+        }
+        if state.can_pause {
+            e.pause_recording(true)?;
+            anyhow::ensure!(e.record_state().paused);
+            std::thread::sleep(Duration::from_millis(300));
+            e.pause_recording(false)?;
+        }
+        let split = state.can_split && e.split_recording().is_ok();
+        std::thread::sleep(Duration::from_millis(1200));
+        let done = e.stop_recording()?;
+        let files = std::fs::read_dir(&dir)?.filter_map(|f| f.ok()).filter(|f| f.path().extension().is_some_and(|x| x == c.ext)).count();
+        println!(
+            "{} 녹화 {} 바이트 / 일시 정지 {} 나누기 {}({}) 챕터 {} / 이 확장자 파일 {}개",
+            c.id,
+            done.metadata()?.len(),
+            state.can_pause,
+            state.can_split,
+            split,
+            state.can_chapter,
+            files
+        );
+        anyhow::ensure!(done.metadata()?.len() > 0);
+        anyhow::ensure!(!e.record_state().recording);
+    }
+
+    // 코덱이 맞지 않는 조합은 시작 전에 막는다: FLV 에 Opus.
+    if encoders.iter().any(|x| x.id == "ffmpeg_opus") {
+        e.set_output_more(OutputMore {
+            record_audio: "ffmpeg_opus".into(),
+            file: RecordFile { container: "flv".into(), ..RecordFile::default() },
+            ..OutputMore::default()
+        });
+        let refused = e.record_layout(&dir.join("bad.flv"), "flv", simple, Layout::Main, RecordOptions::default());
+        println!("FLV + Opus 는 거절: {}", refused.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default());
+        anyhow::ensure!(refused.is_err() && !e.recording());
+    }
+
+    // 사용자 지정 FFmpeg 출력.
+    let custom = dir.join("custom.mkv");
+    e.set_output_more(OutputMore {
+        ffmpeg: FfmpegOut {
+            enabled: true,
+            extension: "mkv".into(),
+            format: "matroska".into(),
+            video_encoder: "libx264".into(),
+            video_kbps: 1500,
+            gop: 60,
+            video_settings: "preset=ultrafast".into(),
+            width: 640,
+            height: 360,
+            audio_encoder: "aac".into(),
+            ..FfmpegOut::default()
+        },
+        ..OutputMore::default()
+    });
+    e.record_layout(&custom, "mkv", simple, Layout::Main, RecordOptions::default())?;
+    let state = e.record_state();
+    std::thread::sleep(Duration::from_secs(2));
+    e.stop_recording()?;
+    println!("FFmpeg 출력 {} 바이트 / 일시 정지 {} 나누기 {}", custom.metadata()?.len(), state.can_pause, state.can_split);
+    anyhow::ensure!(custom.metadata()?.len() > 0);
+
+    // 다시보기: 앞말·뒷말과 이름 형식, 메모리 한도.
+    e.set_output_more(OutputMore {
+        file: RecordFile {
+            name_format: "%CCYY%MM%DD".into(),
+            replay_prefix: "앞".into(),
+            replay_suffix: "뒤".into(),
+            no_spaces: true,
+            overwrite: true,
+            replay_mb: 64,
+            ..RecordFile::default()
+        },
+        ..OutputMore::default()
+    });
+    e.start_replay(&dir, 5, simple)?;
+    std::thread::sleep(Duration::from_secs(2));
+    e.save_replay()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while e.snapshot().saved_clip.is_none() {
+        anyhow::ensure!(std::time::Instant::now() < deadline, "클립 저장 시간 초과");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    e.stop_replay()?;
+    let replays: Vec<String> = std::fs::read_dir(&dir)?
+        .filter_map(|f| f.ok())
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with('앞'))
+        .collect();
+    println!("다시보기 파일 {replays:?}");
+    anyhow::ensure!(replays.iter().any(|n| n.contains('뒤') && !n.contains(' ')));
+
+    // 영상 값 바꾸기: 색 형식·범위와 출력 크기. 같은 값을 다시 넣으면 그대로다.
+    e.set_output_more(OutputMore::default());
+    let changed = VideoMore { format: "I444".into(), space: "sRGB".into(), range: "full".into(), ..VideoMore::default() };
+    e.set_video_full(VideoSpec { width: 1280, height: 720, fps: 30 }, &changed)?;
+    e.set_video_full(VideoSpec { width: 1280, height: 720, fps: 30 }, &changed)?;
+    let path = dir.join("i444.mkv");
+    e.record_layout(&path, "mkv", simple, Layout::Main, RecordOptions::default())?;
+    anyhow::ensure!(e.set_video_full(canvas, &VideoMore::default()).is_err(), "녹화 중에는 영상 설정을 바꾸지 못한다");
+    std::thread::sleep(Duration::from_secs(1));
+    e.stop_recording()?;
+    println!("I444 전체 범위 녹화 {} 바이트", path.metadata()?.len());
+    e.set_video_full(VideoSpec { width: 1280, height: 720, fps: 30 }, &VideoMore::default())?;
+
+    // x264 부하 시험.
+    let probe = e.probe_x264(640, 360, 1, 1500)?;
+    std::thread::sleep(Duration::from_secs(2));
+    let result = probe.finish();
+    println!("x264 부하 시험: {:.1}초 동안 {}장 가운데 {}장 건너뜀 {:?}", result.seconds, result.frames, result.skipped, result.error);
+    anyhow::ensure!(result.frames > 0 && result.error.is_none());
+
+    // 로컬 수신기가 있으면 대역폭 시험과, 네트워크 설정·인증을 먹인 송출.
+    if let Some(port) = std::env::args().nth(2).and_then(|p| p.parse::<u16>().ok()).filter(|p| *p >= 1024) {
+        let target = studio_engine::TargetSpec {
+            id: "local".into(),
+            name: "loopback".into(),
+            layout: Layout::Main,
+            server: format!("rtmp://127.0.0.1:{port}/live"),
+            key: "test".into(),
+        };
+        let probe = e.probe_bandwidth(&target, TargetMore::default(), 2000)?;
+        std::thread::sleep(Duration::from_secs(4));
+        let result = probe.finish();
+        println!("대역폭 시험: {} kbps, 버린 프레임 {} {:?}", result.kbps, result.dropped, result.error);
+        anyhow::ensure!(result.kbps > 0);
+        std::thread::sleep(Duration::from_secs(2));
+        e.set_output_more(OutputMore {
+            stream: pick.clone(),
+            network: Network { dynamic_bitrate: true, low_latency: true, max_retries: 3, retry_sec: 1, ..Network::default() },
+            vod_track: 2,
+            targets: [("local".to_string(), TargetMore { username: "user".into(), password: "pass".into(), bwtest: true })].into(),
+            ..OutputMore::default()
+        });
+        let report = e.start_stream(&[target], simple)?;
+        anyhow::ensure!(report.len() == 1 && report[0].1.is_none() && e.streaming(), "송출 시작: {report:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        e.stop_stream()?;
+        println!("고급 설정을 먹인 송출을 마쳤다");
+    }
+
+    drop(e);
+    println!("고급 출력 확인 완료");
+    Ok(())
+}
+
 // Never load the user's scenes, devices or streaming configuration in this check.
 fn loopback() -> anyhow::Result<()> {
     let port: u16 = std::env::args().nth(2).ok_or_else(|| anyhow::anyhow!("missing port"))?.parse()?;
@@ -155,12 +397,19 @@ fn studio_check() -> anyhow::Result<()> {
     assert!(e.set_vertical(false).is_err());
     std::thread::sleep(Duration::from_secs(1));
     e.take_scene()?;
+    // 맞바꾸기는 전환이 끝난 뒤에 한다. 넘어가는 동안 미리보기는 넘기는 장면 그대로다.
+    let s = e.snapshot();
+    assert_eq!((s.program, s.current), (Some(1), 1));
+    settle(&mut e);
     let s = e.snapshot();
     assert_eq!((s.program, s.current), (Some(1), 0));
     assert_eq!(s.record_layout, Some(Layout::Vertical));
     std::thread::sleep(Duration::from_secs(1));
     e.stop_recording()?;
     assert!(file.metadata()?.len() > 0);
+    transitions_check(&mut e)?;
+    let s = e.snapshot();
+    assert_eq!((s.program, s.current), (Some(1), 0));
     let scenes = dir.join("collection.json");
     e.save_collection(&scenes)?;
     e.set_vertical(false)?;
@@ -202,6 +451,132 @@ fn studio_check() -> anyhow::Result<()> {
     if std::env::var_os("SMOKE_KEEP").is_none() {
         std::fs::remove_dir_all(dir)?;
     }
+    Ok(())
+}
+
+/// 넘어가는 중이 끝날 때까지 기다린다.
+fn settle(e: &mut Engine) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while e.transitioning() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    // 프로그램에서는 짧은 간격으로 도는 일이 이것을 부른다.
+    e.settle_transition();
+}
+
+/// 이름 붙인 전환, T 바, 빠른 전환, 스튜디오 모드 옵션. 스튜디오 모드에서 방송 1번 · 미리보기 0번
+/// 장면인 채로 불리고, 같은 상태로 돌려놓고 끝낸다.
+fn transitions_check(e: &mut Engine) -> anyhow::Result<()> {
+    settle(e);
+    let studio = e.snapshot().studio;
+    println!("전환 {:?} / 지금 {}", studio.transitions.iter().map(|t| format!("{}({})", t.name, t.kind)).collect::<Vec<_>>(), studio.current);
+    assert!(studio.transitions.iter().any(|t| t.kind == "cut_transition" && !t.configurable));
+    assert!(studio.transitions.iter().any(|t| t.kind == "fade_transition" && t.name == studio.current));
+    assert_eq!(studio.quick.len(), 3);
+    assert!(studio.options.swap_scenes && studio.options.duplicate_scene && !studio.options.duplicate_sources);
+
+    // 이름 붙여 만들기, 이름 바꾸기, 설정, 고르기, 지우기
+    let slide = e.add_transition("slide_transition", "옆으로")?;
+    assert_eq!(slide, "옆으로");
+    assert!(e.add_transition("slide_transition", "옆으로").is_err());
+    let auto = e.add_transition("swipe_transition", "")?;
+    e.rename_transition("옆으로", "밀기")?;
+    assert!(e.rename_transition(&studio.current, "다른 이름").is_err(), "기본 전환은 이름을 못 바꾼다");
+    assert!(e.remove_transition(&studio.current).is_err(), "기본 전환은 못 지운다");
+    let (props, _) = e.update_transition("밀기", &json!({ "direction": "up" }))?;
+    assert!(!props.props.is_empty());
+    e.set_current_transition("밀기")?;
+    e.set_transition_ms(200);
+    let t = e.snapshot().transition;
+    assert_eq!((t.name.as_str(), t.kind.as_str(), t.ms), ("밀기", "slide_transition", 200));
+    e.set_scene_transition(0, Some("밀기"), 150)?;
+    assert_eq!(e.scene_transition(0)?.map(|t| (t.name, t.ms)), Some(("밀기".to_string(), 150)));
+    let quick = e.add_quick_transition("밀기", 250, false)?;
+    e.rename_transition("밀기", "밀어서")?;
+    assert_eq!(e.scene_transition(0)?.map(|t| t.name), Some("밀어서".to_string()));
+    assert!(e.quick_transitions().iter().any(|q| q.id == quick && q.name == "밀어서"));
+
+    // 넘기기: 맞바꾸기를 끄면 미리보기 장면이 그대로 남는다.
+    let stops = studio_engine::transition_stops();
+    e.set_studio_options(studio_engine::StudioOptions { swap_scenes: false, ..studio.options });
+    e.take_scene()?;
+    assert!(e.transitioning(), "밀기 전환이 돌고 있어야 한다");
+    settle(e);
+    assert!(studio_engine::transition_stops() > stops, "전환이 끝났다는 신호가 와야 한다");
+    let s = e.snapshot();
+    assert_eq!((s.program, s.current), (Some(0), 0));
+    e.set_studio_options(studio.options);
+
+    // 빠른 전환
+    e.select_scene(1)?;
+    e.trigger_quick_transition(quick)?;
+    settle(e);
+    let s = e.snapshot();
+    assert_eq!((s.program, s.current), (Some(1), 0));
+    let black = e.quick_transitions().into_iter().find(|q| q.fade_to_black).expect("검은 화면 빠른 전환");
+    e.trigger_quick_transition(black.id)?;
+    settle(e);
+    let s = e.snapshot();
+    assert!(s.studio.black);
+    // 검은 화면으로 넘길 때는 맞바꾸지 않는다(OBS 와 같다).
+    assert_eq!((s.program, s.current), (Some(0), 0));
+    e.trigger_quick_transition(black.id)?;
+    settle(e);
+    assert!(!e.snapshot().studio.black);
+    e.select_scene(1)?;
+    e.set_quick_transition_ms(quick, 400)?;
+    e.remove_quick_transition(quick)?;
+    assert!(e.remove_quick_transition(quick).is_err());
+
+    // T 바: 끝까지 밀고 놓으면 넘어가고, 조금 밀다 놓으면 되돌아간다.
+    e.set_tbar(300)?;
+    let s = e.snapshot();
+    assert!(s.studio.tbar_active && s.studio.tbar == 300 && studio_engine::tbar_position() == 300);
+    e.set_tbar(40)?;
+    e.release_tbar()?;
+    let s = e.snapshot();
+    assert!(!s.studio.tbar_active && s.studio.tbar == 0);
+    assert_eq!((s.program, s.current), (Some(0), 1));
+    e.set_tbar(600)?;
+    e.set_tbar(studio_engine::T_BAR_MAX)?;
+    e.release_tbar()?;
+    settle(e);
+    let s = e.snapshot();
+    assert!(!s.studio.tbar_active);
+    assert_eq!((s.program, s.current), (Some(1), 0));
+
+    // 저장하고 불러오면 전환 목록, 고른 전환, 빠른 전환, 장면별 전환이 남는다.
+    let file = std::env::temp_dir().join(format!("hook-transitions-{}.json", std::process::id()));
+    e.save_collection(&file)?;
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    assert!(saved["transitions"].as_array().is_some_and(|l| l.iter().any(|t| t["name"] == "밀어서" && t["id"] == "slide_transition")));
+    assert_eq!(saved["current_transition"], "밀어서");
+    assert_eq!(saved["transition_duration"], 200);
+    assert_eq!(saved["quick_transitions"].as_array().map(Vec::len), Some(3));
+    e.remove_transition(&auto)?;
+    e.remove_transition("밀어서")?;
+    assert!(e.scene_transition(0)?.is_none(), "지운 전환을 쓰던 장면은 기본 전환으로 돌아간다");
+    assert!(e.snapshot().studio.transitions.iter().all(|t| t.name != "밀어서"));
+    e.load_collection(&file)?;
+    std::fs::remove_file(&file)?;
+    let s = e.snapshot();
+    assert_eq!(s.transition.name, "밀어서");
+    assert_eq!(s.transition.ms, 200);
+    assert!(s.studio.transitions.iter().any(|t| t.name == auto));
+    assert_eq!(e.scene_transition(0)?.map(|t| (t.name, t.ms)), Some(("밀어서".to_string(), 150)));
+    let after: serde_json::Value = serde_json::from_str(&e.update_transition("밀어서", &json!({}))?.1)?;
+    assert_eq!(after["direction"], "up", "전환 설정이 남아야 한다");
+
+    // 처음 상태로: 페이드, 스튜디오 모드, 방송 1번 · 미리보기 0번
+    e.set_scene_transition(0, None, 0)?;
+    e.set_current_transition("fade_transition")?;
+    e.set_transition_ms(300);
+    let s = e.snapshot();
+    assert_eq!((s.program, s.current), (None, 1));
+    e.studio_mode(true);
+    e.select_scene(0)?;
+    println!("전환 시험 통과");
     Ok(())
 }
 
@@ -268,6 +643,12 @@ fn edit_check() -> anyhow::Result<()> {
     let group = e.items().iter().find(|i| i.group).map(|i| i.id).unwrap();
     e.ungroup_item(group)?;
     assert_eq!(count(&e), 3);
+    // 빈 묶음(OBS 의 "소스 추가 → 그룹"). 예전에는 힙이 깨져 프로그램이 죽었다.
+    e.group_items(&[], "빈 묶음")?;
+    let empty = e.items().into_iter().find(|i| i.group).expect("빈 묶음");
+    assert!(empty.children.is_empty());
+    e.remove_item(empty.id)?;
+    assert_eq!(count(&e), 3);
 
     // 정렬, 균등 배치, 맞춤선
     let id = e.items()[0].id;
@@ -286,7 +667,7 @@ fn edit_check() -> anyhow::Result<()> {
 
     // 장면 복제·순서·장면 안에 장면·장면별 전환
     let current = e.snapshot().current;
-    e.duplicate_scene(current)?;
+    e.duplicate_scene(current, None)?;
     let snap = e.snapshot();
     assert!(snap.scenes.iter().any(|s| s == "A 복사"));
     assert_eq!(count(&e), 3);
@@ -339,8 +720,84 @@ fn edit_check() -> anyhow::Result<()> {
     e.open_projector("program", -1, 0)?;
     std::thread::sleep(Duration::from_millis(900));
     assert_eq!(e.snapshot().projectors, 2);
+    // 멀티뷰 배치를 하나씩 그려 본다. 이름표와 안전 영역도 껐다 켠다.
+    let options = e.projector_options();
+    for (n, layout) in ["bottom8", "left8", "right8", "top18", "top24", "scenes4", "scenes9", "scenes16", "scenes25", "top8"].into_iter().enumerate() {
+        e.set_projector_options(studio_engine::ProjectorOptions {
+            multiview_layout: layout.into(),
+            multiview_labels: n % 2 == 0,
+            multiview_safe_areas: n % 2 == 1,
+            always_on_top: n % 2 == 0,
+            hide_cursor: true,
+            ..options.clone()
+        });
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    e.set_projector_options(options.clone());
+    assert_eq!(e.projector_options(), options);
+    // 장면 차림표의 "멀티뷰에 표시": 끈 장면은 멀티뷰 칸에서 빠지고, 다시 켜면 돌아온다.
+    assert!(e.scene_in_multiview(0)?);
+    e.set_scene_in_multiview(0, false)?;
+    assert!(!e.scene_in_multiview(0)?);
+    std::thread::sleep(Duration::from_millis(200));
+    e.set_scene_in_multiview(0, true)?;
+    assert!(e.scene_in_multiview(0)?);
+    let saved = e.saved_projectors();
+    println!("적어 둔 프로젝터 {saved:?}");
+    assert_eq!(saved.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>(), ["multiview", "program"]);
+    assert!(saved.iter().all(|p| p.monitor == -1 && p.rect[2] > p.rect[0]));
     e.close_projectors();
     assert_eq!(e.snapshot().projectors, 0);
+    assert_eq!(e.restore_projectors(&saved), 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let again = e.saved_projectors();
+    assert_eq!(again.iter().map(|p| p.rect).collect::<Vec<_>>(), saved.iter().map(|p| p.rect).collect::<Vec<_>>());
+    // 모니터 하나에 전체 화면 프로젝터를 하나만 두는 옵션
+    e.close_projectors();
+    e.set_projector_options(studio_engine::ProjectorOptions { limit_one_fullscreen: true, ..options.clone() });
+    e.open_projector("program", 0, 0)?;
+    e.open_projector("preview", 0, 0)?;
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.snapshot().projectors, 1);
+    assert_eq!(e.saved_projectors()[0].kind, "preview");
+    e.set_projector_options(options);
+    e.close_projectors();
+    assert_eq!(e.snapshot().projectors, 0);
+
+    // 듣기 장치
+    let devices = e.monitoring_devices();
+    println!("듣기 장치 {:?}", devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>());
+    assert_eq!(devices[0].id, "default");
+    e.set_monitoring_device("default")?;
+    assert_eq!(e.monitoring_device(), "default");
+    assert!(e.set_monitoring_device("없는 장치").is_err());
+
+    // 가상 카메라로 내보낼 것 고르기. 가상 카메라가 등록돼 있지 않은 PC 에서는 켜는 것만 건너뛴다.
+    use studio_engine::CameraOutput;
+    assert!(e.set_camera_output(CameraOutput { kind: "scene".into(), name: "없는 장면".into() }).is_err());
+    assert_eq!(e.camera_output(), CameraOutput::default());
+    for (kind, name) in [("preview", ""), ("scene", "A"), ("source", "Red"), ("program", "")] {
+        e.set_camera_output(CameraOutput { kind: kind.into(), name: name.into() })?;
+        match e.camera(true) {
+            Ok(()) => {
+                std::thread::sleep(Duration::from_millis(400));
+                assert!(e.snapshot().camera_active);
+                // 켜진 채로 장면을 바꾸고, 내보낼 것도 바꿔 본다.
+                let now = e.snapshot().current;
+                e.select_scene(now)?;
+                e.set_camera_output(CameraOutput { kind: "preview".into(), name: String::new() })?;
+                std::thread::sleep(Duration::from_millis(200));
+                e.camera(false)?;
+                assert!(!e.snapshot().camera_active);
+                println!("가상 카메라 {kind} 내보내기 확인");
+            }
+            Err(err) => {
+                println!("가상 카메라를 켜지 못해 건너뛴다: {err:#}");
+                break;
+            }
+        }
+    }
+    e.set_camera_output(CameraOutput::default())?;
 
     // 인코더 세부 설정, 트랙 둘, 크기 줄이기, 파일 나누기 옵션으로 녹화한 뒤 mp4 로 옮겨 담기
     println!("인코더 {:?}", studio_engine::encoder_choices());
@@ -355,6 +812,19 @@ fn edit_check() -> anyhow::Result<()> {
     let stats = e.snapshot().stats;
     println!("통계 cpu {} 메모리 {}MB 프레임 {}ms 그린 {} 밀린 {}", stats.cpu, stats.memory_mb, stats.frame_ms, stats.rendered, stats.lagged);
     assert!(stats.memory_mb > 0 && stats.rendered > 0);
+    // 통계 창: 출력별 수치와 초기화
+    e.stats_detail();
+    std::thread::sleep(Duration::from_millis(1200));
+    let detail = e.stats_detail();
+    println!(
+        "통계 창: 그린 {} 밀린 {} 인코딩 {} 건너뜀 {} 디스크 {}GB 남은 녹화 {:?}분 출력 {:?}",
+        detail.rendered, detail.lagged, detail.encoded, detail.skipped, detail.disk_free_gb, detail.disk_full_minutes,
+        detail.outputs.iter().map(|o| format!("{} {} {} {}프레임 {}MB {}kbps", o.kind, o.name, o.status, o.frames, o.megabytes, o.kbps)).collect::<Vec<_>>()
+    );
+    assert!(detail.rendered > 0 && detail.outputs.iter().any(|o| o.kind == "record" && o.status == "active" && o.frames > 0));
+    e.reset_stats();
+    let zero = e.stats_detail();
+    assert!(zero.rendered == 0 && zero.outputs.iter().all(|o| o.frames == 0), "초기화 뒤에는 0 부터 다시 센다");
     let recorded = e.stop_recording()?;
     assert!(recorded.metadata()?.len() > 0, "녹화 파일이 비었다");
     let mp4 = studio_engine::remux(&recorded)?;
@@ -385,10 +855,50 @@ fn edit_check() -> anyhow::Result<()> {
         e.set_mono(&uuid, true)?;
         e.set_tracks(&uuid, 0b101)?;
         e.set_push_to_talk(&uuid, true)?;
-        let dto = e.snapshot().audio.into_iter().find(|x| x.uuid == uuid).unwrap();
-        assert!((dto.balance - 0.25).abs() < 0.01 && dto.mono && dto.tracks == 0b101 && dto.ptt && dto.muted);
-        assert!(e.push_to_talk(true));
-        assert!(!e.snapshot().audio.into_iter().find(|x| x.uuid == uuid).unwrap().muted);
+        let find = |e: &mut Engine| e.snapshot().audio.into_iter().find(|x| x.uuid == uuid).unwrap();
+        let dto = find(&mut e);
+        // 눌러서 말하기는 libobs 가 맡는다. 음소거 단추와는 따로 논다.
+        assert!((dto.balance - 0.25).abs() < 0.01 && dto.mono && dto.tracks == 0b101 && dto.ptt && !dto.muted);
+        println!("공용 눌러서 말하기 키가 먹은 소스가 있나: {}", e.push_to_talk(true));
+        e.push_to_talk(false);
+        // 소스마다 따로: 지연, 제 키, 눌러서 음소거
+        e.set_hold(&uuid, true, true, 250, "F13")?;
+        e.set_hold(&uuid, false, true, 120, "F14")?;
+        let dto = find(&mut e);
+        assert!(dto.ptt && dto.ptt_delay == 250 && dto.ptt_key == "F13");
+        assert!(dto.ptm && dto.ptm_delay == 120 && dto.ptm_key == "F14");
+        let keys = studio_engine::hold_keys();
+        assert!(keys.iter().any(|k| k.uuid == uuid && k.talk && k.combo == "F13"));
+        assert!(keys.iter().any(|k| k.uuid == uuid && !k.talk && k.combo == "F14"));
+        // 제 키가 있는 소스는 공용 키를 따르지 않는다.
+        assert!(!e.push_to_talk(true));
+        println!("소스별 눌러서 말하기 키 누르기: {:?}", e.hold_key(&uuid, true, true).map_err(|e| e.to_string()));
+        let _ = e.hold_key(&uuid, true, false);
+        e.set_hold(&uuid, true, false, 0, "")?;
+        e.set_hold(&uuid, false, false, 0, "")?;
+        // 키 목록은 스냅숏을 만들 때 다시 짠다.
+        let dto = find(&mut e);
+        assert!(!dto.ptt && !dto.ptm);
+        assert!(studio_engine::hold_keys().iter().all(|k| k.uuid != uuid));
+        // 믹서에서 숨기기, 음량 잠금, 0dB 넘는 증폭
+        e.set_mixer_hidden(&uuid, true)?;
+        e.set_volume_locked(&uuid, true)?;
+        e.set_volume(&uuid, 12.0)?;
+        let dto = find(&mut e);
+        assert!(dto.hidden && dto.locked && (dto.db - 12.0).abs() < 0.1, "숨김 {} 잠금 {} dB {}", dto.hidden, dto.locked, dto.db);
+        e.set_volume(&uuid, 99.0)?;
+        assert!((find(&mut e).db - 26.0).abs() < 0.1);
+        e.show_all_in_mixer();
+        e.set_volume_locked(&uuid, false)?;
+        e.set_volume(&uuid, 0.0)?;
+        let dto = find(&mut e);
+        assert!(!dto.hidden && !dto.locked && dto.db.abs() < 0.1);
+        // 채널별 미터
+        e.set_true_peak(true);
+        std::thread::sleep(Duration::from_millis(300));
+        let meters = e.levels().read_channels();
+        println!("채널별 미터 {}개, 첫 소스 채널 {:?}", meters.len(), meters.get(&uuid).map(|m| m.peak.len()));
+        e.set_true_peak(false);
     } else {
         println!("소리 소스가 없어 소리 설정 시험은 건너뛴다");
     }

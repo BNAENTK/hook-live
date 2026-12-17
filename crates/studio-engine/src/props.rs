@@ -45,6 +45,18 @@ pub struct Prop {
     pub alpha: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Prop>,
+    /// info: 알림의 무게(warning, error). 보통 안내면 비어 있다.
+    #[serde(skip_serializing_if = "no_mode")]
+    pub tone: &'static str,
+    /// path, editable_list: 파일 고르는 창이 처음 여는 폴더
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_path: String,
+    /// button: 누르면 열 주소(주소를 여는 단추일 때만)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// frame_rate: 직접 넣을 수 있는 범위 `[최소 분자, 최소 분모, 최대 분자, 최대 분모]`
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<[u32; 4]>,
 }
 
 fn no_mode(mode: &&'static str) -> bool {
@@ -101,23 +113,39 @@ pub fn apply(source: &Source, patch: &Value) -> anyhow::Result<()> {
 }
 
 /// 설정 화면의 단추(예: "새로 고침")를 누른다.
+///
+/// OBS 처럼 화면 스레드에서 누른다. 단추가 창을 띄우는 플러그인(VST 의 "플러그인 화면 열기", 캡처 카드의
+/// 설정 창)이 있어서다. 창이 닫힐 때까지 돌아오지 않는 단추도 있으므로 잠깐만 기다리고, 그 안에 끝나지
+/// 않으면 눌린 것으로 치고 돌아온다(일은 화면 스레드에서 마저 돈다).
 pub fn click(source: &Source, name: &str) -> anyhow::Result<()> {
-    unsafe {
-        let props = obs::obs_source_properties(source.ptr());
+    struct Carry(Source);
+    // SAFETY: 소스는 참조 수로 살아 있고, 화면 스레드로 통째로 넘어가 거기서만 쓰인다.
+    unsafe impl Send for Carry {}
+    let carry = Carry(source.clone());
+    let name = cs(name);
+    let done = crate::ui::call(std::time::Duration::from_millis(1500), move || unsafe {
+        let carry = carry;
+        let source = carry.0.ptr();
+        let props = obs::obs_source_properties(source);
         if props.is_null() {
-            bail!("이 소스에는 설정 항목이 없습니다.");
+            return Err("이 소스에는 설정 항목이 없습니다.");
         }
-        let prop = obs::obs_properties_get(props, cs(name).as_ptr());
+        let prop = obs::obs_properties_get(props, name.as_ptr());
         let found = !prop.is_null();
         if found {
-            obs::obs_property_button_clicked(prop, source.ptr() as *mut c_void);
+            obs::obs_property_button_clicked(prop, source as *mut c_void);
         }
         obs::obs_properties_destroy(props);
-        if !found {
-            bail!("단추를 찾지 못했습니다.");
+        if found {
+            Ok(())
+        } else {
+            Err("단추를 찾지 못했습니다.")
         }
+    });
+    match done {
+        Some(Err(why)) => bail!("{why}"),
+        Some(Ok(())) | None => Ok(()),
     }
-    Ok(())
 }
 
 /// 목록 항목 `name` 에서 고를 수 있는 첫 값. 기본값이 비어 있는 장치 목록을 채울 때 쓴다.
@@ -144,6 +172,12 @@ pub fn first_choice(source: &Source, name: &str, skip: &[&str]) -> Option<String
         obs::obs_properties_destroy(props);
         found
     }
+}
+
+/// 소스가 아닌 것(스크립트)의 설정 항목을 읽는다. `settings` 는 지금 값이다.
+pub(crate) unsafe fn read(props: *mut obs::obs_properties_t, settings: &Data) -> Vec<Prop> {
+    obs::obs_properties_apply_settings(props, settings.as_ptr());
+    walk(props, &settings.value_with_defaults())
 }
 
 unsafe fn walk(props: *mut obs::obs_properties_t, values: &Value) -> Vec<Prop> {
@@ -197,7 +231,14 @@ unsafe fn one(p: *mut obs::obs_property_t, values: &Value) -> Prop {
         obs::obs_property_type_OBS_PROPERTY_TEXT => {
             prop.value = stored.unwrap_or_else(|| Value::from(""));
             match obs::obs_property_text_type(p) {
-                obs::obs_text_type_OBS_TEXT_INFO => prop.kind = "info",
+                obs::obs_text_type_OBS_TEXT_INFO => {
+                    prop.kind = "info";
+                    prop.tone = match obs::obs_property_text_info_type(p) {
+                        obs::obs_text_info_type_OBS_TEXT_INFO_WARNING => "warning",
+                        obs::obs_text_info_type_OBS_TEXT_INFO_ERROR => "error",
+                        _ => "",
+                    };
+                }
                 kind => {
                     prop.kind = "text";
                     prop.mode = match kind {
@@ -217,6 +258,7 @@ unsafe fn one(p: *mut obs::obs_property_t, values: &Value) -> Prop {
                 _ => "file",
             };
             prop.filter = st(obs::obs_property_path_filter(p));
+            prop.default_path = st(obs::obs_property_path_default_path(p));
         }
         obs::obs_property_type_OBS_PROPERTY_LIST => {
             prop.kind = "list";
@@ -255,7 +297,29 @@ unsafe fn one(p: *mut obs::obs_property_t, values: &Value) -> Prop {
             prop.alpha = kind == obs::obs_property_type_OBS_PROPERTY_COLOR_ALPHA;
             prop.value = stored.unwrap_or_else(|| Value::from(0xFFFF_FFFFu32));
         }
-        obs::obs_property_type_OBS_PROPERTY_BUTTON => prop.kind = "button",
+        obs::obs_property_type_OBS_PROPERTY_BUTTON => {
+            prop.kind = "button";
+            if obs::obs_property_button_type(p) == obs::obs_button_type_OBS_BUTTON_URL {
+                prop.url = st(obs::obs_property_button_url(p));
+            }
+        }
+        obs::obs_property_type_OBS_PROPERTY_FRAME_RATE => {
+            // 값은 `{numerator, denominator}` 이거나, 플러그인이 내놓은 보기 가운데 하나를 고른 `{option}` 이다.
+            prop.kind = "frame_rate";
+            prop.value = stored.unwrap_or(Value::Null);
+            for idx in 0..obs::obs_property_frame_rate_options_count(p) {
+                prop.options.push(Choice {
+                    label: st(obs::obs_property_frame_rate_option_description(p, idx)),
+                    value: Value::from(st(obs::obs_property_frame_rate_option_name(p, idx))),
+                    disabled: false,
+                });
+            }
+            for idx in 0..obs::obs_property_frame_rate_fps_ranges_count(p) {
+                let lo = obs::obs_property_frame_rate_fps_range_min(p, idx);
+                let hi = obs::obs_property_frame_rate_fps_range_max(p, idx);
+                prop.ranges.push([lo.numerator, lo.denominator, hi.numerator, hi.denominator]);
+            }
+        }
         obs::obs_property_type_OBS_PROPERTY_FONT => {
             prop.kind = "font";
             prop.value = stored.unwrap_or(Value::Null);
@@ -264,6 +328,12 @@ unsafe fn one(p: *mut obs::obs_property_t, values: &Value) -> Prop {
             prop.kind = "editable_list";
             prop.value = stored.unwrap_or_else(|| Value::Array(Vec::new()));
             prop.filter = st(obs::obs_property_editable_list_filter(p));
+            prop.default_path = st(obs::obs_property_editable_list_default_path(p));
+            prop.mode = match obs::obs_property_editable_list_type(p) {
+                obs::obs_editable_list_type_OBS_EDITABLE_LIST_TYPE_FILES => "files",
+                obs::obs_editable_list_type_OBS_EDITABLE_LIST_TYPE_FILES_AND_URLS => "files_and_urls",
+                _ => "strings",
+            };
         }
         obs::obs_property_type_OBS_PROPERTY_GROUP => {
             prop.kind = "group";

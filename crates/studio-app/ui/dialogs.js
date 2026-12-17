@@ -1,5 +1,5 @@
 // 가운데 뜨는 팝업. 열려 있는 동안 미리보기는 숨긴다(미리보기 자식 창이 웹 요소를 가리기 때문).
-import { $, el } from "./api.js";
+import { $, el, invoke } from "./api.js";
 
 let onChange = () => {};
 let closer = null;
@@ -74,6 +74,20 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+/** 오른쪽 단추를 누른 때. 그 직후에 여는 고르기 창은 차림표로 띄운다([`choose`]). */
+let rightClickAt = -Infinity;
+const RIGHT_CLICK_WINDOW = 500;
+document.addEventListener("contextmenu", () => void (rightClickAt = performance.now()), true);
+
+/** 마우스 자리에 운영체제의 차림표를 띄우고 고른 것을 돌려준다. 고르지 않고 닫으면 null. */
+async function nativeMenu(choices) {
+  const items = choices.map((c, i) =>
+    c.sep ? { separator: true } : { id: String(i), label: c.name, hint: c.hint ?? "", disabled: !!c.disabled },
+  );
+  const id = await invoke("context_menu", { items });
+  return id == null ? null : (choices[Number(id)] ?? null);
+}
+
 /** 글자 한 줄을 묻는다. 취소하면 null. */
 export function ask(title, label, value = "") {
   return new Promise((resolve) => {
@@ -116,6 +130,13 @@ export function confirmBox(title, text, okLabel = "확인") {
 
 /** 여러 개 가운데 하나를 고른다. `choices`: [{ id, name, hint }]. 취소하면 null. */
 export function choose(title, choices, note = "") {
+  // 오른쪽 단추를 눌러 연 것이면 OBS 처럼 마우스 자리에 운영체제의 차림표로 띄운다. 웹 화면 안에 그린
+  // 차림표는 미리보기 창 뒤로 들어가 보이지 않기 때문이다. 띄우지 못하면 아래의 팝업으로 넘어간다.
+  if (performance.now() - rightClickAt < RIGHT_CLICK_WINDOW) {
+    rightClickAt = -Infinity;
+    return nativeMenu(choices).catch(() => choose(title, choices, note));
+  }
+  choices = choices.filter((c) => !c.sep);
   return new Promise((resolve) => {
     let picked = null;
     const grid = el(

@@ -28,6 +28,7 @@ OBS 는 OBS Project 의 상표다. HooK Live 는 OBS Project 와 관계가 없�
 | 이름 | 라이선스 | 소스 코드 |
 | --- | --- | --- |
 | libobs-rs (libobs, libobs-wrapper) | GPL-3.0 | https://github.com/libobs-rs/libobs-rs |
+| obs-sl-browser r144-hook1 (선택 기능, HooK Live 수정본) | GNU GPL v2, 수정 소스 및 라이선스는 HooK-Live-Streamlabs-r144-hook1.zip에 포함 | https://github.com/streamlabs/obs-sl-browser |
 | Tauri | MIT 또는 Apache-2.0 | https://github.com/tauri-apps/tauri |
 | Pretendard 글꼴 | SIL Open Font License 1.1 (전문은 `Pretendard-OFL.txt`) | https://github.com/orioncactus/pretendard |
 | Microsoft Visual C++ 런타임 | Microsoft 재배포 조건 | — |

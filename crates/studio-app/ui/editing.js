@@ -2,19 +2,13 @@
 // 미리보기는 웹 위에 뜨는 창이라 그 위에 겹치는 메뉴는 가려진다. 그래서 전부 위쪽 바의 단추나 팝업으로 둔다.
 import { $, el, invoke, listen } from "./api.js";
 import { confirmBox, choose, isModalOpen, openModal } from "./dialogs.js";
-import { isDragging, setBox } from "./edit.js";
+import { isDragging } from "./edit.js";
+import { selection } from "./lists.js";
+import { transformExtras } from "./editmore.js";
 import { fillIcons, icon } from "./icons.js";
 import { app, baseName, dirName, mmss, state, transitionKinds } from "./shared.js";
-
-const BLENDS = [
-  ["normal", "보통"],
-  ["additive", "더하기"],
-  ["subtract", "빼기"],
-  ["screen", "스크린"],
-  ["multiply", "곱하기"],
-  ["lighten", "밝게"],
-  ["darken", "어둡게"],
-];
+import { multiviewFields, projectorFields } from "./studio-settings.js";
+import { BLENDS } from "./editmath.js";
 
 /** Snapshot 을 돌려주는 편집 명령을 부르고, 고른 항목의 네모를 다시 맞춘다. */
 async function edit(cmd, args = {}) {
@@ -33,14 +27,12 @@ export function redo() {
   if (state.snap?.redo != null) edit("redo");
 }
 
+// 복사·복제·정렬은 고른 것 전부에 한다(lists.js 의 selection).
 async function copyItem() {
-  const id = state.snap?.selected;
-  if (!id) return;
-  try {
-    await invoke("item_copy", { id });
-    app.say("복사했습니다. Ctrl+V 로 붙여 넣습니다.");
-  } catch (e) {
-    app.fail(e);
+  const ids = selection();
+  if (!ids.length) return;
+  if (await app.call("items_copy", { ids })) {
+    app.say(ids.length > 1 ? `소스 ${ids.length}개를 복사했습니다. Ctrl+V 로 붙여 넣습니다.` : "복사했습니다. Ctrl+V 로 붙여 넣습니다.");
   }
 }
 
@@ -50,19 +42,39 @@ function pasteItem(duplicate = false) {
 }
 
 function duplicateItem() {
-  const id = state.snap?.selected;
-  if (id) edit("item_duplicate", { id });
+  const ids = selection();
+  if (ids.length) edit("items_duplicate", { ids });
 }
 
 // ── 정렬 ─────────────────────────────────────────────────────────────
 
-async function align(how) {
+function align(how) {
+  const ids = selection();
+  if (ids.length) edit("items_align", { ids, how });
+}
+
+// 셋 이상을 골랐으면 그것들만, 아니면 잠그지 않은 보이는 소스 전부의 사이를 같게 벌린다.
+function distribute(horizontal) {
+  edit("items_distribute_some", { ids: selection(), horizontal });
+}
+
+/** 고른 것 전부를 맞춘다: reset, fit, stretch, center, rot_cw, flip_h … (엔진의 arrange_item). */
+export function arrange(how) {
+  const ids = selection();
+  if (ids.length) edit("items_arrange", { ids, how });
+}
+
+/** 고른 것 전부의 그리는 순서를 바꾼다: up, down, top, bottom. */
+export function reorder(how) {
+  const ids = selection();
+  if (ids.length) edit("items_order", { ids, how });
+}
+
+/** 고른 소스 하나의 변형을 복사한다. */
+export async function copyTransform() {
   const id = state.snap?.selected;
-  if (!id) return;
-  try {
-    setBox(await invoke("item_align", { id, how }));
-  } catch (e) {
-    app.fail(e);
+  if (id && selection().length <= 1 && (await app.call("transform_copy", { id }))) {
+    app.say("변형을 복사했습니다. 다른 소스를 오른쪽 단추로 눌러 변형 → 변형 붙여넣기를 고르세요.");
   }
 }
 
@@ -99,6 +111,7 @@ export async function openTransform() {
 
   const keep = el("input", { type: "checkbox", checked: true });
   const error = el("p", { class: "msg is-error" });
+  const more = transformExtras(id, t);
   const body = el("div", {},
     el("fieldset", { class: "group" },
       el("legend", { text: "위치와 크기 (방송 화면 화소)" }),
@@ -131,6 +144,8 @@ export async function openTransform() {
       ),
       el("p", { class: "hint row-gap", text: "소스의 눈 단추로 보이기·숨기기를 바꿀 때 이 효과가 나옵니다." }),
     ),
+    // 기준점, 뒤집기, 경계 상자, 크기 조절 필터, 혼합 방식, 효과 세부 설정, 변형 복사(editmore.js).
+    ...more.nodes,
     error,
   );
 
@@ -166,6 +181,12 @@ export async function openTransform() {
             }
             if (value !== shown[key]) patch[key] = value;
           }
+          const extra = more.patch();
+          if (!extra) {
+            error.textContent = "경계 상자의 너비와 높이는 0보다 커야 합니다.";
+            return false;
+          }
+          Object.assign(patch, extra);
           if (!Object.keys(patch).length) return;
           try {
             await invoke("item_transform_set", { id, patch });
@@ -267,6 +288,14 @@ async function openProjector() {
       sceneField,
       el("label", { class: "field" }, el("span", { text: "띄울 곳" }), where),
       error,
+      // 커서 숨기기·항상 위·멀티뷰 배치 등. 고르는 대로 바로 저장되고 열려 있는 프로젝터에도 먹는다.
+      el("details", { class: "more" },
+        el("summary", { text: "프로젝터·멀티뷰 옵션" }),
+        ...projectorFields(),
+        el("div", { class: "sep" }),
+        ...multiviewFields(),
+        el("p", { class: "hint", text: "프로젝터 창을 오른쪽 단추로 누르면 창↔전체 화면, 항상 위, 닫기를 고를 수 있습니다." }),
+      ),
     ),
     buttons,
   });
@@ -288,7 +317,8 @@ async function groupOrUngroup() {
 
   const boxes = loose.map((it) => ({
     it,
-    input: el("input", { type: "checkbox", checked: it.id === s.selected }),
+    // 여럿을 골라 두었으면 그것들이 미리 체크되어 나온다.
+    input: el("input", { type: "checkbox", checked: selection().includes(it.id) }),
   }));
   const name = el("input", { type: "text", value: "묶음", spellcheck: false });
   const error = el("p", { class: "msg is-error" });
@@ -353,8 +383,14 @@ export function createMediaBar(uuid) {
   const stop = el("button", { class: "mini", type: "button", title: "정지", "aria-label": "정지", onclick: () => act("stop") }, icon("stop"));
   const time = el("span", { class: "media-time" });
   const seek = el("input", { type: "range", min: 0, max: 0, step: 100, value: 0, title: "재생 위치", "aria-label": "재생 위치" });
+  // 재생 목록이 있는 소스(VLC 비디오 소스)에는 이전·다음 곡 단추를 붙인다.
+  const kind = (state.snap?.items ?? []).flatMap((it) => [it, ...(it.children ?? [])]).find((it) => it.uuid === uuid)?.kind;
+  const listed = kind === "vlc_source";
+  const previous = el("button", { class: "mini", type: "button", title: "이전 항목", "aria-label": "이전 항목", hidden: !listed, onclick: () => act("previous") }, icon("next"));
+  previous.firstElementChild?.style.setProperty("transform", "scaleX(-1)");
+  const next = el("button", { class: "mini", type: "button", title: "다음 항목", "aria-label": "다음 항목", hidden: !listed, onclick: () => act("next") }, icon("next"));
   const node = el("div", { class: "media-bar", hidden: true },
-    el("div", { class: "media-row" }, toggle, restart, stop, time),
+    el("div", { class: "media-row" }, previous, toggle, restart, stop, next, time),
     seek,
     el("div", { class: "sep" }),
   );
@@ -475,8 +511,8 @@ export function initEditing() {
   for (const b of $("arrange").querySelectorAll("[data-align]")) {
     b.addEventListener("click", () => align(b.dataset.align));
   }
-  $("tb-dist-h").addEventListener("click", () => edit("items_distribute", { horizontal: true }));
-  $("tb-dist-v").addEventListener("click", () => edit("items_distribute", { horizontal: false }));
+  $("tb-dist-h").addEventListener("click", () => distribute(true));
+  $("tb-dist-v").addEventListener("click", () => distribute(false));
   $("tb-transform").addEventListener("click", openTransform);
   $("tb-safe").addEventListener("click", () => app.call("safe_area", { on: !state.snap.safe_area }));
   $("tb-shot").addEventListener("click", screenshot);
@@ -499,6 +535,20 @@ export function initEditing() {
     } else if (e.code === "KeyY") {
       e.preventDefault();
       redo();
+    } else if (e.code === "KeyC" && e.shiftKey) {
+      // OBS 와 같은 변형 단축키: Ctrl+Shift+C 변형 복사, Ctrl+E 변형 편집, Ctrl+R 초기화,
+      // Ctrl+F 화면에 맞추기, Ctrl+S 화면에 늘리기, Ctrl+화살표·Home·End 순서.
+      e.preventDefault();
+      copyTransform();
+    } else if (e.code === "KeyE" && !e.shiftKey) {
+      e.preventDefault();
+      openTransform();
+    } else if ((e.code === "KeyR" || e.code === "KeyF" || e.code === "KeyS") && !e.shiftKey) {
+      e.preventDefault();
+      arrange({ KeyR: "reset", KeyF: "fit", KeyS: "stretch" }[e.code]);
+    } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key) && !e.shiftKey) {
+      e.preventDefault();
+      reorder({ ArrowUp: "up", ArrowDown: "down", Home: "top", End: "bottom" }[e.key]);
     } else if (e.code === "KeyC") {
       // 알림 줄의 글자를 긁어 둔 상태면 글자 복사를 그대로 둔다.
       if (String(window.getSelection() ?? "")) return;

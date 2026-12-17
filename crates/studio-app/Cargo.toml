@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# 업데이트 시험용. 릴리스 응답을 이 PC 의 파일(HOOK_LIVE_UPDATE_FEED)에서 읽고 `file:` 주소를 받는다.
+# 배포본은 이 기능 없이 빌드한다.
+update-test = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -22,9 +27,11 @@ log = { workspace = true }
 env_logger = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

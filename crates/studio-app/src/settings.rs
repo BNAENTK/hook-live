@@ -23,6 +23,47 @@ pub const KEY_MASK: &str = "********";
 /// 처음부터 있는 장면 묶음·프로필의 이름.
 pub const DEFAULT_NAME: &str = "기본";
 
+/// 한 동작에 건 키 조합들. 예전 설정 파일은 조합 하나를 글자로 적었으므로 글자와 목록을 다 읽고,
+/// 적을 때는 늘 목록으로 적는다.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Combos(pub Vec<String>);
+
+impl Combos {
+    /// 빈 것과 겹친 것을 뺀다.
+    pub fn tidy(self) -> Self {
+        let mut out: Vec<String> = Vec::new();
+        for combo in self.0 {
+            let combo = combo.trim().to_string();
+            if !combo.is_empty() && !out.contains(&combo) {
+                out.push(combo);
+            }
+        }
+        Self(out)
+    }
+}
+
+impl Serialize for Combos {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Combos {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(match Shape::deserialize(deserializer)? {
+            Shape::One(combo) => Self(vec![combo]),
+            Shape::Many(combos) => Self(combos),
+        }
+        .tidy())
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct AutoRule {
@@ -82,14 +123,18 @@ pub struct Prefs {
     pub transition_ms: u32,
     /// 전환 종류별 설정(JSON 글자). 스팅어의 영상 파일 같은 것.
     pub transition_settings: HashMap<String, String>,
-    /// 동작 이름 → 키 조합("Ctrl+Shift+F9"). 비어 있으면 안 쓴다.
-    pub hotkeys: BTreeMap<String, String>,
+    /// 동작 이름 → 키 조합들("Ctrl+Shift+F9"). 한 동작에 여러 조합을 걸 수 있고, 같은 조합을 여러
+    /// 동작에 걸 수도 있다(OBS 와 같다). 동작 이름의 목록은 `actions.rs` 에 있다.
+    pub hotkeys: BTreeMap<String, Combos>,
     /// 눌러서 말하기 키("F8", "Ctrl+Space"). 비어 있으면 안 쓴다.
     pub ptt_key: String,
+    /// 알림 영역(시계 옆)에 아이콘을 둔다. OBS 처럼 기본이 켜짐이다.
+    pub tray_icon: bool,
     /// 최소화하면 작업 표시줄 대신 알림 영역으로 간다.
     pub tray_minimize: bool,
-    /// 켤 때 새 버전이 있는지 확인한다.
-    pub update_check: bool,
+    /// 켤 때와 30분마다 새 버전이 있는지 보고, 있으면 물어본다. 저절로 받지는 않는다.
+    /// (0.1.0 의 `update_check` 는 기본이 꺼짐이라 이름을 바꿨다. 옛 값은 읽지 않는다.)
+    pub auto_update: bool,
     pub auto_scene: AutoScene,
     /// 잠근 GIPHY 키. 화면에는 [`KEY_MASK`] 로만 보낸다.
     pub giphy_key: String,
@@ -97,6 +142,14 @@ pub struct Prefs {
     pub bgm_files: Vec<String>,
     pub bgm_volume: f32,
     pub bgm_shuffle: bool,
+    /// 믹서·스튜디오 모드·프로젝터·가상 카메라의 선택. 설정 화면의 "저장"과 따로, 고를 때마다 적는다.
+    /// 칸이 없는 옛 설정 파일은 기본값으로 읽힌다.
+    pub studio: crate::mixer_more::StudioPrefs,
+    /// OBS "고급" 출력 방식의 설정(인코더별 설정, 영상·소리 형식, 네트워크, 녹화 파일 등).
+    /// 칸이 없는 옛 설정 파일은 기본값으로 읽히고, 기본값은 예전 동작과 같다.
+    pub output: crate::output_more::OutputPrefs,
+    /// 편집 화면의 설정(붙기, 거리 표시, 미리보기 잠금). 칸이 없는 옛 설정 파일은 기본값으로 읽힌다.
+    pub editing: crate::editing_more::EditPrefs,
 }
 
 impl Default for Prefs {
@@ -137,14 +190,18 @@ impl Default for Prefs {
             transition_settings: HashMap::new(),
             hotkeys: BTreeMap::new(),
             ptt_key: String::new(),
+            tray_icon: true,
             tray_minimize: false,
-            update_check: false,
+            auto_update: true,
             auto_scene: AutoScene::default(),
             giphy_key: String::new(),
             watermark: None,
             bgm_files: Vec::new(),
             bgm_volume: -12.0,
             bgm_shuffle: false,
+            studio: crate::mixer_more::StudioPrefs::default(),
+            output:crate::output_more::OutputPrefs::default(),
+            editing: crate::editing_more::EditPrefs::default(),
         }
     }
 }
@@ -176,18 +233,17 @@ impl Prefs {
         if !RECORD_FORMATS.contains(&self.record_format.as_str()) {
             self.record_format = RECORD_FORMATS[0].into();
         }
+        self.output = self.output.cleaned();
+        self.editing = self.editing.cleaned();
         self.ptt_key = self.ptt_key.trim().to_string();
         self.bgm_volume = if self.bgm_volume.is_finite() { self.bgm_volume.clamp(-60.0, 0.0) } else { -12.0 };
         self.auto_scene.rules.retain(|r| !r.title.trim().is_empty() && !r.scene.is_empty());
-        // 같은 조합을 두 동작에 걸 수는 없다.
-        let mut seen: Vec<&str> = Vec::new();
-        for combo in self.hotkeys.values().filter(|c| !c.is_empty()) {
-            if seen.contains(&combo.as_str()) {
-                bail!("단축키 '{combo}' 가 두 군데에 들어 있습니다.");
-            }
-            seen.push(combo);
-        }
-        if !self.ptt_key.is_empty() && seen.contains(&self.ptt_key.as_str()) {
+        // 예전 이름의 동작을 지금 이름으로 옮기고, 빈 조합과 한 동작 안에서 겹친 조합을 지운다.
+        // 같은 조합을 여러 동작에 거는 것은 막지 않는다. 시작과 중지에 같은 키를 주면 토글이 된다.
+        self.hotkeys = crate::actions::migrated(std::mem::take(&mut self.hotkeys));
+        // 조합 키의 순서만 다른 것("Shift+Ctrl+A" 와 "Ctrl+Shift+A")도 같은 키다.
+        let ptt = crate::actions::canonical(&self.ptt_key);
+        if !ptt.is_empty() && self.hotkeys.values().any(|combos| combos.0.iter().any(|c| crate::actions::canonical(c) == ptt)) {
             bail!("눌러서 말하기 키 '{}' 가 단축키와 겹칩니다.", self.ptt_key);
         }
         Ok(self)
@@ -249,6 +305,9 @@ pub struct Target {
     pub key: String,
     pub layout: Layout,
     pub enabled: bool,
+    /// 플랫폼 단추로 만든 대상이면 그 플랫폼 이름(youtube, tiktok, pandatv …). 직접 넣은 것은 비어 있다.
+    #[serde(default)]
+    pub platform: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -263,6 +322,24 @@ pub struct Settings {
     pub profile: String,
     /// 플랫폼 이름(youtube, twitch, chzzk, soop) → 연동 정보.
     pub platforms: BTreeMap<String, PlatformConf>,
+    /// OBS 가 쓰는 플러그인 폴더(`%ProgramData%\obs-studio\plugins`)의 플러그인도 불러올지.
+    pub obs_plugins: bool,
+    /// Python 스크립트를 돌릴 Python 설치 폴더. 비어 있으면 Lua 스크립트만 돈다.
+    pub python_dir: String,
+    /// 넣어 둔 OBS 스크립트.
+    pub scripts: Vec<crate::compat::ScriptEntry>,
+    /// 플러그인 독의 배치(16진수): 붙은 변, 탭, 나눔, 크기, 떠 있는 독의 자리. OBS 의 `DockState` 와 같다.
+    pub dock_state: String,
+    /// 독을 잠가 두었는지(끌어서 옮기거나 떼거나 닫지 못한다).
+    pub dock_locked: bool,
+    /// 옆(왼쪽·오른쪽) 독이 창의 높이를 다 쓰게 할지.
+    pub dock_side: bool,
+    /// 사용자가 만든 브라우저 독.
+    pub browser_docks: Vec<crate::compat::BrowserDock>,
+    /// 프로필과 상관없는 일반 설정(묻기, 자동 녹화, 단축키 초점, 우선순위, 색).
+    pub general: crate::general_more::General,
+    /// 송출 대상 id → 그 대상의 사용자 이름·잠근 암호·트위치 시험 모드. 대상 목록과 따로 둔다.
+    pub target_more: BTreeMap<String, crate::output_more::TargetAuth>,
 }
 
 impl Default for Settings {
@@ -273,6 +350,15 @@ impl Default for Settings {
             collection: DEFAULT_NAME.into(),
             profile: DEFAULT_NAME.into(),
             platforms: BTreeMap::new(),
+            obs_plugins: true,
+            python_dir: String::new(),
+            scripts: Vec::new(),
+            dock_state: String::new(),
+            dock_locked: false,
+            dock_side: false,
+            browser_docks: Vec::new(),
+            general: crate::general_more::General::default(),
+            target_more: BTreeMap::new(),
         }
     }
 }

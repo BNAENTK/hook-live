@@ -1,8 +1,9 @@
 //! HTTPS 요청. Windows 에 들어 있는 WinHTTP 를 그대로 쓴다(인증서 검사와 프록시 설정은 Windows 를 따른다).
 //!
-//! 플랫폼 공식 API, GIPHY 검색, 새 버전 확인에만 쓴다. `https://` 주소만 받는다.
+//! 플랫폼 공식 API, GIPHY 검색, 새 버전 확인과 받기에만 쓴다. `https://` 주소만 받는다.
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr;
 
 use anyhow::{anyhow, bail};
@@ -89,6 +90,51 @@ pub fn request(
     body: Option<&[u8]>,
     limit: usize,
 ) -> anyhow::Result<Response> {
+    let mut out = Vec::new();
+    let status = exchange(method, url, headers, body, &mut |chunk| {
+        if out.len() + chunk.len() > limit {
+            bail!("응답이 너무 큽니다.");
+        }
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(Response { status, body: out })
+}
+
+/// 큰 파일을 받아 `dest` 에 쓴다. 받은 바이트 수를 `progress` 로 알린다. 응답 코드를 돌려준다.
+/// 200 번대가 아니면 파일을 남기지 않는다. `limit` 를 넘으면 그만둔다.
+pub fn download(url: &str, dest: &Path, limit: u64, progress: &mut dyn FnMut(u64)) -> anyhow::Result<u32> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(dest).map_err(|e| anyhow!("받을 파일을 만들지 못했습니다: {e}"))?;
+    let mut got = 0u64;
+    let result = exchange("GET", url, &[], None, &mut |chunk| {
+        got += chunk.len() as u64;
+        if got > limit {
+            bail!("파일이 예상보다 큽니다.");
+        }
+        file.write_all(chunk).map_err(|e| anyhow!("파일에 쓰지 못했습니다: {e}"))?;
+        progress(got);
+        Ok(())
+    });
+    let done = result.and_then(|status| {
+        file.flush().map_err(|e| anyhow!("파일에 쓰지 못했습니다: {e}"))?;
+        Ok(status)
+    });
+    drop(file);
+    if !matches!(done, Ok(status) if (200..300).contains(&status)) {
+        let _ = std::fs::remove_file(dest);
+    }
+    done
+}
+
+/// 요청을 보내고 응답 본문을 조각마다 `sink` 에 넘긴다. 응답 코드를 돌려준다.
+fn exchange(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<u32> {
     let (host, port, path) = split(url)?;
     unsafe {
         let session = Handle::new(
@@ -145,7 +191,7 @@ pub fn request(
             &mut size,
             ptr::null_mut(),
         );
-        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut available = 0u32;
             if WinHttpQueryDataAvailable(req.0, &mut available) == 0 {
@@ -154,21 +200,17 @@ pub fn request(
             if available == 0 {
                 break;
             }
-            if out.len() + available as usize > limit {
-                bail!("응답이 너무 큽니다.");
-            }
-            let start = out.len();
-            out.resize(start + available as usize, 0);
+            let want = (available as usize).min(buf.len());
             let mut read = 0u32;
-            if WinHttpReadData(req.0, out[start..].as_mut_ptr() as *mut c_void, available, &mut read) == 0 {
+            if WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, want as u32, &mut read) == 0 {
                 bail!("응답을 끝까지 받지 못했습니다.");
             }
-            out.truncate(start + read as usize);
             if read == 0 {
                 break;
             }
+            sink(&buf[..read as usize])?;
         }
-        Ok(Response { status, body: out })
+        Ok(status)
     }
 }
 

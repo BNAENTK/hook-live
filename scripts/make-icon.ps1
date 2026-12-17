@@ -1,6 +1,6 @@
 ﻿# 정사각형 로고 원본(PNG) 한 장으로 화면용 logo.png 와 Windows 아이콘 icon.ico 를 만든다.
 # 예: scripts\make-icon.ps1 -Src 원본.png -LogoOut crates\studio-app\ui\logo.png -IcoOut crates\studio-app\icons\icon.ico
-param([string]$Src, [string]$LogoOut, [string]$IcoOut, [string]$PreviewOut)
+param([string]$Src, [string]$LogoOut, [string]$IcoOut, [string]$PreviewOut, [string]$ReviewOut)
 Add-Type -AssemblyName System.Drawing
 
 function New-Tile([Drawing.Image]$img, [int]$size) {
@@ -70,6 +70,20 @@ function Get-DibBytes([Drawing.Bitmap]$bmp) {
 }
 
 $img = [Drawing.Image]::FromFile($Src)
+
+if ($ReviewOut) {
+    if ($img.Width -ne $img.Height -or $img.Width -lt 1024) {
+        $img.Dispose()
+        throw 'Use a square source at least 1024 pixels wide.'
+    }
+    $tile = New-Tile $img 1024
+    try {
+        $tile.Save($ReviewOut, [Drawing.Imaging.ImageFormat]::Png)
+        if ((Get-Item -LiteralPath $ReviewOut).Length -gt 5000000) {
+            throw 'Review PNG exceeds the 5 MB limit.'
+        }
+    } finally { $tile.Dispose() }
+}
 
 $logo = New-Tile $img 256
 $logo.Save($LogoOut, [Drawing.Imaging.ImageFormat]::Png)

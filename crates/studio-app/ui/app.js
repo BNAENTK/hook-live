@@ -2,16 +2,28 @@
 import { $, el, invoke, listen } from "./api.js";
 import { ask, choose, confirmBox, isModalOpen, onModalChange, openModal } from "./dialogs.js";
 import { createPropsForm } from "./forms.js";
-import { initEdit, isDragging, refreshBox, selectedId, setBox } from "./edit.js";
+import { initEdit, isDragging, refreshBox, selectedId, setBox, setPick } from "./edit.js";
+import { fillSize, initView, viewChanged } from "./view.js";
+import { findItem as listItem, initLists, removeItems, renameScene as renameSceneRow, renderItems, renderScenes, selectAll, selection } from "./lists.js";
+import { addExisting, filterTools, initEditMore, openSceneMenu, openSourceMenu, propsExtras, removeScene, renderEditMore, sceneSource } from "./editmore.js";
 import { YUKKE_OVERLAYS, yukkeUrl } from "./yukke.js";
-import { clock, inspectBroadcast, outputStatus } from "./broadcast.js";
+import { clock, inspectBroadcast, outputStatus, offerTikTok, streamlabsOutput } from "./broadcast.js";
 import { icon } from "./icons.js";
-import { app, state, transitionKinds } from "./shared.js";
-import { addSceneSource, createMediaBar, initEditing, renderTools, screenshot } from "./editing.js";
+import { app, state } from "./shared.js";
+import { initMixer, renderMixer } from "./mixer.js";
+import { initTransitions, renderTransitions, takeOnDoubleClick } from "./transitions.js";
+import { loadStudioPrefs } from "./studio-prefs.js";
+import { cameraLabel, openCameraOutput, pickProjectorPlace } from "./studio-settings.js";
+import { addSceneSource, createMediaBar, initEditing, openTransform, renderTools } from "./editing.js";
 import { audioExtras, initOutputs, renderOutputs, syncAutoScene } from "./outputs.js";
 import { initSettings, openSettings } from "./settings.js";
+import { initRecordMore, renderRecordMore, targetMoreFields } from "./output-more.js";
 import { initPlatforms, openPlatforms, renderViewers } from "./platforms.js";
 import { initDecor, openDecor, renderDecor } from "./decor.js";
+import { initUpdate } from "./update.js";
+import { bootGeneral } from "./general.js";
+import { renderChannels, openStreamlabs, finishStreamlabs } from "./connect.js";
+import { initDocks, placeDocks } from "./docks.js";
 
 const preview = $("preview");
 const wrap = preview.parentElement;
@@ -22,6 +34,8 @@ function setTheme(dark) {
   theme.setAttribute("aria-pressed", String(dark));
   theme.textContent = dark ? "라이트 모드" : "다크 모드";
   localStorage.setItem("theme", dark ? "dark" : "light");
+  // 독(Qt 창)의 색과 플러그인이 묻는 "어두운 화면인가"도 같이 바꾼다.
+  invoke("theme_set", { dark }).catch(() => {});
 }
 setTheme(localStorage.getItem("theme") === "dark");
 theme.onclick = () => setTheme(!document.documentElement.classList.contains("dark"));
@@ -59,7 +73,9 @@ function canvas() {
 // 방송 화면 비율을 지키면서 남는 자리에 가장 크게 넣는다.
 function fitPreview() {
   if (state.page !== "live" || isModalOpen()) return;
-  fitSurface(preview, canvas());
+  // 미리보기를 확대해 두었으면 둘레의 자리를 꽉 채우고, 그 안에서 엔진이 배율대로 그린다(view.js).
+  fitSurface(preview, fillSize() ?? canvas());
+  viewChanged();
   const s = state.snap;
   if (s && !$("monitor-screen").hidden) {
     fitSurface(monitor, s.program != null ? canvas() : s.layout === "vertical" ? s.video : s.vertical);
@@ -98,9 +114,11 @@ function syncPreview(node) {
 
 // 팝업이 떠 있거나 다른 화면을 볼 때는 미리보기 창을 숨긴다.
 function syncVisibility() {
-  const on = state.page === "live" && !isModalOpen();
+  // `previewOff` 는 단축키 "미리보기 끄기"로 끈 상태다(general.js).
+  const on = state.page === "live" && !isModalOpen() && !state.previewOff;
   $("preview-hidden").hidden = on;
   invoke("show_preview", { on }).catch(() => {});
+  placeDocks();
   if (on) requestAnimationFrame(() => fitPreview());
 }
 
@@ -115,6 +133,7 @@ function apply(snap) {
   const sizeChanged = !state.snap || JSON.stringify(canvas()) !== JSON.stringify(canvasOf(snap))
     || state.snap.layout !== snap.layout || state.snap.program !== snap.program || !!state.snap.vertical !== !!snap.vertical;
   state.snap = snap;
+  if (snap.streaming) finishStreamlabs();
   render();
   if (sizeChanged) fitPreview();
   if (snap.saved_clip) {
@@ -149,7 +168,7 @@ function renderStage(s) {
   $("take").disabled = !next;
   const status = outputStatus(s, state.targets);
   $("health").textContent = status;
-  $("health").classList.toggle("warn", s.streaming && status !== "송출 중");
+  $("health").classList.toggle("warn", s.streaming && !["송출 중", "Streamlabs 송출 중"].includes(status));
   $("video-rate").textContent = s.stats.fps.toFixed(1) + " fps" + (s.streaming ? " · " + s.stats.kbps.toLocaleString() + " kbps" : "");
   $("dropped").textContent = s.streaming ? "손실 " + s.stats.dropped + " 프레임" : "";
   $("dropped").classList.toggle("warn", s.stats.dropped > 0);
@@ -183,7 +202,12 @@ function render() {
   $("chip-video").textContent = `${size.width}×${size.height} · ${s.video.fps}fps`;
 
   $("chip-rec").hidden = !s.recording;
-  $("chip-rec").textContent = (s.dual_recording ? "동시 녹화 " : s.record_layout === "vertical" ? "세로 녹화 " : "녹화 ") + clock(s.record_seconds);
+  $("chip-rec").textContent =
+    (s.record_paused ? "⏸ " : "") +
+    (s.dual_recording ? "동시 녹화 " : s.record_layout === "vertical" ? "세로 녹화 " : "녹화 ") +
+    (s.record_paused ? "일시 정지 " : "") +
+    clock(s.record_seconds);
+  $("chip-rec").classList.toggle("is-paused", !!s.record_paused);
   $("chip-live").hidden = !s.streaming;
   $("chip-live").textContent = outputStatus(s, state.targets) + " " + clock(s.stream_seconds);
   $("rec-layout").hidden = !s.vertical;
@@ -211,16 +235,19 @@ function render() {
   btnRec.textContent = s.recording ? "녹화 중지" : "녹화 시작";
   btnRec.classList.toggle("is-on", s.recording);
   const btnLive = $("btn-live");
-  btnLive.textContent = state.starting ? "연결 중…" : s.streaming ? "송출 중지" : "송출 시작";
+  btnLive.textContent = state.starting ? "연결 중…" : s.streaming ? "송출 중지"
+    : offerTikTok(state.streamlabs, state.targets) ? "TikTok 송출 설정" : "송출 시작";
   btnLive.disabled = state.starting;
   btnLive.classList.toggle("btn-key", !s.streaming);
   btnLive.classList.toggle("is-on", s.streaming);
 
   renderScenes();
   renderItems();
-  renderMixer();
+  renderMixer(s);
   renderTargets();
-  renderTransition();
+  // 전환 목록, T 바, 빠른 전환, 스튜디오 모드의 이름표·배치(transitions.js). renderStage 뒤에 불러야 한다.
+  renderTransitions(s);
+  $("btn-camera-out").textContent = cameraLabel();
 
   $("layout-seg").hidden = !s.vertical;
   for (const b of $("layout-seg").querySelectorAll("button")) b.classList.toggle("is-on", b.dataset.layout === s.layout);
@@ -228,6 +255,8 @@ function render() {
 
   const one = s.selected !== 0;
   for (const id of ["item-props", "item-filters", "item-up", "item-down", "item-remove"]) $(id).disabled = !one;
+  // 더 보기 단추, 그리고 장면 묶음을 새로 불러왔을 때의 없는 파일 확인(editmore.js).
+  renderEditMore(s);
   $("scene-remove").disabled = s.scenes.length <= 1 || s.program === s.current;
 
   // 새 모듈이 맡은 곳. 단추의 켜짐·꺼짐과 글자만 고치고 입력칸은 다시 만들지 않는다.
@@ -235,165 +264,40 @@ function render() {
   renderOutputs(s);
   renderViewers(s);
   renderDecor(s);
+  renderRecordMore(s);
 }
 
-let sceneSignature = "";
-function renderScenes() {
-  const s = state.snap;
-  const signature = JSON.stringify([s.scenes, s.current, s.program]);
-  if (signature === sceneSignature) return;
-  sceneSignature = signature;
-  $("scenes").replaceChildren(
-    ...s.scenes.map((name, idx) =>
-      el("li", {
-        class: idx === s.current ? "is-on" : "",
-        tabIndex: 0, role: "button", "aria-pressed": String(idx === s.current),
-        onkeydown: e => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            e.currentTarget.click();
-          }
-        },
-        onclick: () => idx !== state.snap.current && call("scene_select", { idx }).then(afterSelection),
-        ondblclick: () => renameScene(idx),
-      }, el("span", { class: "name", text: name }),
-      idx === s.program ? el("b", { class: "program-tag", text: "출력" }) : null),
-    ),
-  );
-}
+// 장면 목록과 소스 목록은 lists.js 가 그린다(여럿 고르기, 줄에서 이름 바꾸기, 끌어서 순서 바꾸기, 묶음 안의 소스).
 
-let itemSignature = "";
-// 펼쳐 둔 묶음(항목 id). Snapshot 이 다시 와도 접히지 않게 따로 기억한다.
-const openGroups = new Set();
-
-function renderItems() {
-  const s = state.snap;
-  const signature = JSON.stringify([s.current, s.layout, s.selected, s.items, [...openGroups]]);
-  if (signature === itemSignature) return;
-  itemSignature = signature;
-  $("items").replaceChildren(...s.items.flatMap(itemRows));
-  if (!s.items.length) $("items").append(el("li", { class: "sub", text: "소스가 없습니다. ＋ 를 눌러 추가하세요." }));
-}
-
-// 항목 한 줄. 묶음이면 접고 펴는 단추가 붙고, 펼쳐 두었으면 안에 든 소스가 아래에 이어진다.
-function itemRows(it) {
-  const s = state.snap;
-  const open = !!it.group && openGroups.has(it.id);
-  const row = el("li", {
-    class: it.id === s.selected ? "is-on" : "",
-    onclick: () => selectItem(it.id),
-    ondblclick: () => openDrawer(it.uuid),
-  },
-    it.group
-      ? el("button", {
-        class: "mini", type: "button", title: open ? "묶음 접기" : "묶음 펼치기", "aria-expanded": String(open),
-        onclick: (e) => {
-          e.stopPropagation();
-          if (open) openGroups.delete(it.id);
-          else openGroups.add(it.id);
-          renderItems();
-        },
-      }, icon(open ? "chevDown" : "chevRight"))
-      : null,
-    el("button", {
-      class: `mini${it.visible ? "" : " is-off"}`, type: "button", title: it.visible ? "숨기기" : "보이기",
-      onclick: (e) => { e.stopPropagation(); call("item_visible", { id: it.id, on: !it.visible }); },
-    }, icon(it.visible ? "eye" : "hidden")),
-    el("button", {
-      class: `mini${it.locked ? "" : " is-off"}`, type: "button", title: it.locked ? "잠금 풀기" : "잠그기(미리보기에서 안 잡힘)",
-      onclick: (e) => { e.stopPropagation(); call("item_locked", { id: it.id, on: !it.locked }).then(refreshBox); },
-    }, icon(it.locked ? "locked" : "unlocked")),
-    el("span", { class: "name", text: it.name, title: it.name }),
-    it.group ? el("span", { class: "sub", text: `묶음 ${it.children?.length ?? 0}` }) : null,
-  );
-  if (!open) return [row];
-  const kids = (it.children ?? []).map((child) =>
-    el("li", { class: "child", title: "두 번 누르면 설정을 엽니다", ondblclick: () => openDrawer(child.uuid) },
-      el("button", {
-        class: `mini${child.visible ? "" : " is-off"}`, type: "button", title: child.visible ? "숨기기" : "보이기",
-        onclick: (e) => { e.stopPropagation(); call("child_visible", { group: it.id, id: child.id, on: !child.visible }); },
-      }, icon(child.visible ? "eye" : "hidden")),
-      el("span", { class: "name", text: child.name, title: child.name }),
-    ));
-  if (!kids.length) kids.push(el("li", { class: "child sub", text: "묶음이 비어 있습니다." }));
-  return [row, ...kids];
-}
-
-// 믹서는 슬라이더를 끄는 중에 다시 만들면 손에서 빠진다. 목록이 같으면 값만 고친다.
-let mixerSig = "";
-const meters = new Map(); // uuid → { bar, shown }
-
-function renderMixer() {
-  const audio = state.snap.audio;
-  const sig = JSON.stringify(audio.map((a) => [a.uuid, a.name]));
-  if (sig !== mixerSig) {
-    mixerSig = sig;
-    meters.clear();
-    $("mixer").replaceChildren(
-      ...audio.map((a) => {
-        const bar = el("i");
-        meters.set(a.uuid, { bar, shown: -100, since: performance.now(), signal: -Infinity, peak: -Infinity });
-        const db = el("span", { class: "db", "data-db": a.uuid });
-        return el("li", { "data-uuid": a.uuid },
-          el("span", { class: "name", text: a.name, title: a.name }),
-          el("div", { class: "meter-box" },
-            el("div", { class: "meter" }, bar),
-            el("input", {
-              type: "range", min: -60, max: 0, step: 0.5, value: a.db, title: "음량", "data-vol": a.uuid,
-              oninput: (e) => {
-                const value = Number(e.target.value);
-                db.textContent = dbText(value);
-                invoke("audio_volume", { uuid: a.uuid, db: value }).catch(fail);
-              },
-              onchange: () => call("commit"),
-            }),
-          ),
-          db,
-          el("button", {
-            class: "mini", type: "button", "data-mute": a.uuid,
-            onclick: () => call("audio_mute", { uuid: a.uuid, muted: !state.snap.audio.find((x) => x.uuid === a.uuid)?.muted }),
-          }),
-          el("button", { class: "mini", type: "button", text: "⚙", title: "설정·필터", onclick: () => openDrawer(a.uuid) }),
-        );
-      }),
-    );
-    if (!audio.length) $("mixer").append(el("li", { class: "hint", text: "소리 나는 소스가 없습니다." }));
-  }
-  for (const a of audio) {
-    const slider = $("mixer").querySelector(`[data-vol="${a.uuid}"]`);
-    if (slider && document.activeElement !== slider) slider.value = a.db;
-    const db = $("mixer").querySelector(`[data-db="${a.uuid}"]`);
-    if (db && document.activeElement !== slider) db.textContent = dbText(a.db);
-    const mute = $("mixer").querySelector(`[data-mute="${a.uuid}"]`);
-    if (mute && mute.dataset.muted !== String(a.muted)) {
-      mute.dataset.muted = String(a.muted);
-      mute.replaceChildren(icon(a.muted ? "muted" : "volume"));
-      mute.title = a.muted ? "소리 켜기" : "소리 끄기";
-      mute.classList.toggle("is-off", a.muted);
-    }
-  }
-}
-
-function dbText(db) {
-  return db <= -60 ? "-∞ dB" : `${db.toFixed(1)} dB`;
-}
+// 오디오 믹서는 mixer.js 가 그린다(채널별 미터, 숨기기, 잠금, 세로 배치, 고급 오디오 속성).
 
 function renderTargets() {
   const s = state.snap;
+  renderChannels();
   const stateOf = (id) => s.live.find((l) => l.id === id);
-  $("targets-empty").hidden = state.targets.length > 0;
+  const session = streamlabsOutput(s);
+  $("targets-empty").hidden = state.targets.length > 0 || !!session;
+  $("targets-empty").textContent = state.streamlabs
+    ? "틱톡을 누르면 여기서 계정을 연결하고 스트림 키 없이 방송을 준비할 수 있습니다."
+    : "위에서 방송할 플랫폼을 선택하세요. ＋로 서버 주소와 스트림 키를 직접 넣을 수 있습니다.";
   $("targets").replaceChildren(
+    ...(session ? [el("li", {},
+      el("span", { class: "name", text: "Streamlabs" }),
+      el("span", { class: "state " + (session.state === "live" ? "is-live" : ""), text:
+        session.state === "live" ? session.kbps.toLocaleString() + "k" :
+        session.state === "waiting" ? "지연 대기" : "다시 연결" }))] : []),
     ...state.targets.map((t) => {
       const live = stateOf(t.id);
       const status = live
         ? live.state === "waiting"
           ? el("span", { class: "state", text: "지연 대기", title: "송출 지연 시간만큼 기다린 뒤 나갑니다" })
           : el("span", { class: `state ${live.state === "live" ? "is-live" : "is-bad"}`, text: live.state === "live" ? `${live.kbps.toLocaleString()}k` : "다시 연결" })
+        : session ? el("span", { class: "sub", text: "송출 제외" })
         : s.streaming && t.enabled ? el("span", { class: "state is-bad", text: "연결 실패" })
-        : !t.has_key ? el("span", { class: "state is-bad", text: "키 없음" }) : null;
+        : t.needs_key && !t.has_key ? el("span", { class: "state is-bad", text: "키 없음" }) : null;
       return el("li", { onclick: () => !s.streaming && !state.starting && editTarget(t) },
         el("input", {
-          type: "checkbox", checked: t.enabled, disabled: s.streaming || state.starting, title: "이 대상으로 송출",
+          type: "checkbox", checked: !session && t.enabled, disabled: s.streaming || state.starting, title: "이 대상으로 송출",
           onclick: (e) => e.stopPropagation(),
           onchange: async (e) => {
             state.targets = await invoke("target_enable", { id: t.id, on: e.target.checked });
@@ -408,20 +312,11 @@ function renderTargets() {
   );
 }
 
-let transitionReady = false;
-function renderTransition() {
-  if (!transitionReady) return;
-  const t = state.snap.transition;
-  if (document.activeElement !== $("transition-kind")) $("transition-kind").value = t.kind;
-  if (document.activeElement !== $("transition-ms")) $("transition-ms").value = t.ms;
-  $("transition-ms").disabled = t.kind === "cut_transition";
-}
-
 // ── 장면 ─────────────────────────────────────────────────────────────
 
-async function renameScene(idx) {
-  const name = await ask("장면 이름 바꾸기", "이름", state.snap.scenes[idx]);
-  if (name) call("scene_rename", { idx, name });
+// 장면 이름은 목록의 줄에서 바로 바꾼다(lists.js).
+function renameScene(idx) {
+  renameSceneRow(idx);
 }
 
 $("scene-add").addEventListener("click", async () => {
@@ -429,12 +324,7 @@ $("scene-add").addEventListener("click", async () => {
   if (name) call("scene_add", { name }).then(afterSelection);
 });
 $("scene-rename").addEventListener("click", () => renameScene(state.snap.current));
-$("scene-remove").addEventListener("click", async () => {
-  const name = state.snap.scenes[state.snap.current];
-  if (await confirmBox("장면 삭제", `'${name}' 장면을 지웁니다. 이 장면에만 있던 소스도 함께 사라집니다.`, "삭제")) {
-    call("scene_remove", { idx: state.snap.current }).then(afterSelection);
-  }
-});
+$("scene-remove").addEventListener("click", () => removeScene(state.snap.current));
 
 // 장면이나 화면 방향이 바뀌면 고른 것이 풀린다.
 function afterSelection() {
@@ -444,9 +334,9 @@ function afterSelection() {
 
 // 실행 취소·붙여넣기처럼 엔진이 고른 것을 바꿨을 수 있을 때 네모를 다시 읽는다.
 async function reselect() {
-  const id = state.snap?.selected ?? 0;
   try {
-    setBox(id ? await invoke("item_box", { id }) : null);
+    // 여럿을 골랐을 수 있으므로 고른 것 전부의 네모를 읽는다.
+    setPick(await invoke("selection_boxes"));
   } catch {
     setBox(null);
   }
@@ -455,14 +345,16 @@ async function reselect() {
 
 // ── 소스 ─────────────────────────────────────────────────────────────
 
+// 장면에 바로 놓인 항목과 묶음 안의 항목(열쇠가 묶음 번호와 섞여 있다) 모두에서 찾는다.
 function itemById(id) {
-  return state.snap.items.find((it) => it.id === id);
+  return listItem(id)?.item;
 }
 
 async function selectItem(id) {
   try {
     setBox(await invoke("item_select", { id }));
     state.snap.selected = selectedId();
+    if (state.snap.edit) state.snap.edit.selection = selectedId() ? [selectedId()] : [];
     render();
     syncDrawerToSelection();
   } catch (e) {
@@ -495,9 +387,12 @@ $("item-add").addEventListener("click", async () => {
   const kinds = await invoke("source_kinds");
   // 다른 장면을 통째로 소스처럼 넣는 것은 종류가 아니라 따로 고르는 흐름이다.
   const scene = { id: "__scene", name: "다른 장면", hint: "장면 안에 장면 넣기" };
-  const picked = await choose("소스 추가", state.snap.scenes.length > 1 ? [...kinds, scene] : kinds);
+  // 이미 만들어 둔 소스를 이 장면에도 놓는 것(같은 소스를 함께 쓴다)도 따로 고르는 흐름이다.
+  const existing = { id: "__existing", name: "이미 있는 소스", hint: "다른 장면의 소스를 함께 쓰기" };
+  const picked = await choose("소스 추가", state.snap.scenes.length > 1 ? [...kinds, existing, scene] : [...kinds, existing]);
   if (!picked) return;
   if (picked.id === scene.id) return addSceneSource();
+  if (picked.id === existing.id) return addExisting();
   const uuid = await addSource(picked.id);
   if (uuid) openDrawer(uuid);
 });
@@ -510,28 +405,16 @@ $("item-filters").addEventListener("click", () => {
   const it = itemById(state.snap.selected);
   if (it) openDrawer(it.uuid, "filters");
 });
-$("item-up").addEventListener("click", () => call("item_order", { id: state.snap.selected, how: "up" }));
-$("item-down").addEventListener("click", () => call("item_order", { id: state.snap.selected, how: "down" }));
-$("item-remove").addEventListener("click", () => removeItem(state.snap.selected));
-
-async function removeItem(id) {
-  const it = itemById(id);
-  if (!it) return;
-  if (!(await confirmBox("소스 삭제", `'${it.name}' 을(를) 이 장면에서 지웁니다.`, "삭제"))) return;
-  setBox(null);
-  await call("item_remove", { id });
-  syncDrawerToSelection();
-}
+// 순서·삭제·맞춤은 고른 것 전부에 한다(여럿을 골랐으면 서로의 위아래는 그대로 둔다).
+$("item-up").addEventListener("click", () => call("items_order", { ids: selection(), how: "up" }).then(reselect));
+$("item-down").addEventListener("click", () => call("items_order", { ids: selection(), how: "down" }).then(reselect));
+$("item-remove").addEventListener("click", () => removeItems(selection()));
 
 for (const b of $("arrange").querySelectorAll("[data-how]")) {
   b.addEventListener("click", async () => {
-    const id = state.snap.selected;
-    if (!id) return;
-    try {
-      setBox(await invoke("item_arrange", { id, how: b.dataset.how }));
-    } catch (e) {
-      fail(e);
-    }
+    const ids = selection();
+    if (!ids.length) return;
+    if (await call("items_arrange", { ids, how: b.dataset.how })) reselect();
   });
 }
 
@@ -540,20 +423,38 @@ for (const b of $("layout-seg").querySelectorAll("button")) {
 }
 
 initEdit({
-  canvas,
-  onSelect: (id) => {
+  onSelect: (id, ids) => {
     state.snap.selected = id;
+    state.snap.edit = { ...(state.snap.edit ?? {}), selection: ids ?? (id ? [id] : []) };
     render();
     syncDrawerToSelection();
   },
   onCommit: () => call("commit"),
+  // 끌어 옮기기·돌리기·네모로 고르기가 끝나면 엔진이 저장한 뒤의 상태를 돌려준다.
+  onSnapshot: (snap) => {
+    apply(snap);
+    reselect();
+  },
+  onSelectAll: selectAll,
   onOpen: (id) => {
     const it = itemById(id);
     if (it) openDrawer(it.uuid);
   },
-  onRemove: removeItem,
+  onRemove: removeItems,
   onError: fail,
 });
+initLists({
+  itemMenu: (row) => openSourceMenu({ row }),
+  sceneMenu: openSceneMenu,
+  sceneRemove: removeScene,
+  // 스튜디오 모드에서 "장면을 두 번 눌러 전환"을 켰으면 두 번 눌러 출력으로 넘긴다(OBS 와 같다).
+  sceneDouble: () => {
+    if (!takeOnDoubleClick()) return false;
+    call("take_scene").then(afterSelection);
+    return true;
+  },
+});
+initEditMore();
 
 // ── 소스 설정 칸 ─────────────────────────────────────────────────────
 
@@ -563,6 +464,8 @@ function findSource(uuid) {
   return s.items.find((x) => x.uuid === uuid)
     ?? s.items.flatMap((x) => x.children ?? []).find((x) => x.uuid === uuid)
     ?? s.audio.find((x) => x.uuid === uuid)
+    // 장면에도 필터를 건다. 장면 필터를 열어 둔 것이면 장면의 이름이 온다(editmore.js).
+    ?? sceneSource(uuid)
     ?? null;
 }
 
@@ -593,6 +496,8 @@ function closeDrawer() {
 // 고른 소스가 바뀌면 열려 있는 설정 칸도 따라간다. 소스가 사라졌으면 닫는다.
 function syncDrawerToSelection() {
   if (!state.drawer) return;
+  // 장면 필터를 보고 있을 때는 소스를 골라도 따라가지 않는다.
+  if (sceneSource(state.drawer.uuid)) return;
   const s = state.snap;
   const it = itemById(s.selected);
   if (it && it.uuid !== state.drawer.uuid) return openDrawer(it.uuid, state.drawer.tab);
@@ -603,6 +508,7 @@ async function drawDrawer() {
   const d = state.drawer;
   if (!d) return;
   $("drawer-title").textContent = sourceName(d.uuid);
+  syncDrawerViews(d);
   for (const b of $("drawer-tabs").querySelectorAll("button")) b.classList.toggle("is-on", b.dataset.tab === d.tab);
   const body = $("drawer-body");
 
@@ -650,7 +556,8 @@ async function drawDrawer() {
       extra.push(el("div", { class: "sep" }));
     }
     // 영상·음악 파일 소스면 맨 위에 재생 단추 줄이 나온다(조작할 수 없는 소스면 스스로 숨는다).
-    body.replaceChildren(createMediaBar(d.uuid), ...extra, d.form.node);
+    // 맨 아래에는 기본값으로 되돌리기, 디인터레이스, 이 소스만 스크린샷이 붙는다(editmore.js).
+    body.replaceChildren(createMediaBar(d.uuid), ...extra, d.form.node, propsExtras(d));
     return;
   }
 
@@ -693,14 +600,16 @@ async function drawDrawer() {
     },
   }, el("option", { value: "", text: "＋ 필터 추가…" }), kinds.map((k) => el("option", { value: k.id, text: `${k.name} (${k.hint})` })));
 
-  const parts = [el("label", { class: "field" }, adder), list];
+  // 목록 아래의 도구 줄: 필터 이름 바꾸기, 기본값으로, 복사와 붙여넣기(editmore.js).
+  const parts = [el("label", { class: "field" }, adder), list, filterTools(d, filters, drawDrawer)];
   if (!filters.length) parts.push(el("p", { class: "hint", text: "걸어 둔 필터가 없습니다. 크로마 키, 색 보정, 잡음 줄이기 같은 효과를 여기서 겁니다." }));
   if (d.filter) {
     const filter = d.filter;
     d.form = createPropsForm({
       load: () => invoke("filter_props", { uuid: d.uuid, filter }),
       update: (patch) => invoke("filter_update", { uuid: d.uuid, filter, patch }),
-      click: () => invoke("filter_props", { uuid: d.uuid, filter }),
+      // 필터 설정 안의 단추(예: 다시 불러오기)를 실제로 누른다.
+      click: (name) => invoke("filter_button", { uuid: d.uuid, filter, name }),
       onError: fail,
     });
     parts.push(el("div", { class: "sep" }), d.form.node);
@@ -709,6 +618,24 @@ async function drawDrawer() {
 }
 
 $("drawer-close").addEventListener("click", closeDrawer);
+// 소스만 따로 띄우기와 상호작용 창. 화면이 없는 소스(소리 장치)에는 단추가 나오지 않는다.
+for (const [id, interact] of [["drawer-view", false], ["drawer-interact", true]]) {
+  $(id).addEventListener("click", async () => {
+    const d = state.drawer;
+    if (!d) return;
+    // 상호작용 창은 늘 창으로 뜬다. 소스만 띄우는 프로젝터는 창과 전체 화면(모니터) 가운데 고른다.
+    const place = interact ? { monitor: null } : await pickProjectorPlace(`'${sourceName(d.uuid)}' 띄울 곳`);
+    if (place) call("source_view", { uuid: d.uuid, monitor: place.monitor, interact });
+  });
+}
+async function syncDrawerViews(d) {
+  $("drawer-view").hidden = true;
+  $("drawer-interact").hidden = true;
+  const caps = await invoke("source_caps", { uuid: d.uuid }).catch(() => null);
+  if (!caps || state.drawer !== d) return;
+  $("drawer-view").hidden = !caps.video;
+  $("drawer-interact").hidden = !caps.interactive;
+}
 $("drawer-rename").addEventListener("click", async () => {
   const d = state.drawer;
   if (!d) return;
@@ -741,73 +668,15 @@ $("audio-add").addEventListener("click", async () => {
   }
 });
 
-// 소리 크기 표시. 올라갈 때는 바로, 내려갈 때는 천천히.
-let lastMeterRead = 0;
-setInterval(async () => {
-  if (state.page !== "live" || document.hidden || !meters.size) return;
-  let levels;
-  try {
-    levels = await invoke("levels");
-  } catch {
-    return;
-  }
-  const now = performance.now();
-  for (const [uuid, m] of meters) {
-    const db = levels[uuid] ?? -100;
-    if (now - lastMeterRead > 1000) m.since = now;
-    if (db > -60) m.signal = now;
-    if (db >= -0.5) m.peak = now;
-    const hot = now - m.peak < 2000;
-    m.bar.parentElement.classList.toggle("hot", hot);
-    m.shown = Math.max(db, m.shown - 2.5);
-    const width = m.bar.parentElement.clientWidth;
-    if (width && m.width !== width) {
-      m.width = width;
-      m.bar.style.backgroundSize = `${width}px 100%`;
-    }
-    m.bar.style.width = `${Math.max(0, Math.min(100, ((m.shown + 60) / 60) * 100))}%`;
-  }
-  lastMeterRead = now;
-}, 70);
+// 소리 크기 표시(미터)는 mixer.js 가 맡는다.
 
 // ── 송출 대상 ────────────────────────────────────────────────────────
 
-const PLATFORMS = [
-  { id: "custom", name: "직접 입력", server: "", hint: "서버 주소(rtmp:// 또는 rtmps://)와 스트림 키를 넣습니다." },
-  { id: "youtube", name: "유튜브", server: "rtmp://a.rtmp.youtube.com/live2", hint: "유튜브 스튜디오 › 라이브 스트리밍 › 스트림 키를 복사해 넣습니다." },
-  { id: "twitch", name: "트위치", server: "rtmp://live.twitch.tv/app", hint: "크리에이터 대시보드 › 설정 › 방송 › 기본 스트림 키를 복사해 넣습니다." },
-  { id: "tiktok", name: "틱톡", server: "", hint: "틱톡 LIVE 센터의 '스트림 설정'에 나오는 서버 URL 과 스트림 키를 그대로 붙여 넣습니다. 키는 방송마다 새로 나올 수 있습니다." },
-  { id: "chzzk", name: "치지직", server: "", hint: "치지직 스튜디오 › 방송 설정에 나오는 스트림 URL 과 스트림 키를 붙여 넣습니다." },
-  { id: "soop", name: "SOOP", server: "", hint: "SOOP 방송국 대시보드 › 방송 설정에 나오는 스트림 URL 과 스트림 키를 붙여 넣습니다." },
-];
-
+/** 서버 주소와 스트림 키를 직접 넣는 창. 플랫폼 단추로 만든 대상도 여기서 고칠 수 있다. */
 function editTarget(target = null) {
   const s = state.snap;
-  const platform = el("select", {}, PLATFORMS.map((p) => el("option", { value: p.id, text: p.name })));
-  const hint = el("p", { class: "note", text: PLATFORMS[0].hint });
-  const center = el("button", { class: "link", type: "button", text: "TikTok LIVE 센터 열기 ↗", hidden: true,
-    onclick: () => invoke("tiktok_center").catch(fail) });
-  const login = el("button", { class: "link", type: "button", text: "TikTok 로그인 확인 ↗", hidden: true,
-    onclick: async () => {
-      login.disabled = true;
-      loginNote.textContent = "브라우저에서 로그인 결과를 기다리는 중입니다.";
-      try {
-        await invoke("tiktok_login");
-        loginNote.textContent = "계정 인증 확인 완료. 방송을 시작하려면 LIVE 센터의 서버 주소와 키가 필요합니다.";
-      } catch (err) {
-        loginNote.textContent = String(err);
-      } finally {
-        login.disabled = false;
-      }
-    } });
-  const loginNote = el("p", { class: "note", role: "status", hidden: true });
-  let loginAvailable = false;
-  if (!target) invoke("tiktok_login_available").then(ready => {
-    loginAvailable = ready;
-    login.hidden = !ready || center.hidden;
-  }).catch(() => {}); // Optional component. The existing LIVE Center path stays available.
-  const name = el("input", { type: "text", value: target?.name ?? "", spellcheck: false });
-  const server = el("input", { type: "text", value: target?.server ?? "", spellcheck: false, placeholder: "rtmp://…" });
+  const name = el("input", { type: "text", value: target?.name ?? "", spellcheck: false, placeholder: "예: 내 방송 서버" });
+  const server = el("input", { type: "text", value: target?.server ?? "", spellcheck: false, placeholder: "rtmp://… · srt://… · https://…(WHIP) · https://….m3u8(HLS)" });
   const key = el("input", { type: "password", value: "", autocomplete: "off", placeholder: target?.has_key ? "저장된 키를 그대로 씁니다. 바꿀 때만 입력" : "스트림 키" });
   const layout = el("select", {},
     el("option", { value: "main", text: `가로 화면 (${s.video.width}×${s.video.height})` }),
@@ -815,31 +684,17 @@ function editTarget(target = null) {
   );
   layout.value = target?.layout === "vertical" && s.vertical ? "vertical" : "main";
   const error = el("p", { class: "msg is-error" });
-
-  platform.addEventListener("change", () => {
-    const p = PLATFORMS.find((x) => x.id === platform.value);
-    hint.textContent = p.hint;
-    center.hidden = p.id !== "tiktok";
-    login.hidden = !loginAvailable || center.hidden;
-    loginNote.hidden = center.hidden;
-    if (p.id === "tiktok" && s.vertical) layout.value = "vertical";
-    if (p.id !== "custom") {
-      server.value = p.server;
-      key.value = "";
-      if (!name.value.trim() || PLATFORMS.some((x) => x.name === name.value.trim())) name.value = p.name;
-    }
-  });
+  const more = targetMoreFields(target, server);
 
   const body = el("div", {},
-    target ? null : el("label", { class: "field" }, el("span", { text: "플랫폼" }), platform),
-    target ? null : hint,
-    target ? null : center,
-    target ? null : login,
-    target ? null : loginNote,
+    target ? null : el("p", { class: "note", text: "서버 주소와 스트림 키를 넣습니다. 방송 플랫폼은 송출 대상의 플랫폼 단추로 연결하는 편이 쉽습니다." }),
     el("label", { class: "field" }, el("span", { text: "이름" }), name),
     el("label", { class: "field" }, el("span", { text: "서버 주소" }), server),
     el("label", { class: "field" }, el("span", { text: "스트림 키" }), key),
+    el("p", { class: "hint", text: "주소의 앞머리로 보내는 방식이 정해집니다: rtmp:// · rtmps:// (스트림 키), srt:// (키 칸은 stream id, 비워도 됨), rist:// (키 칸은 암호문), https:// 는 WebRTC(WHIP, 키 칸은 토큰). https:// 주소에 .m3u8 이 들어 있으면 HLS 로 올립니다(예: https://서버/경로/master.m3u8, 유튜브 HLS 인제스트 주소)." }),
     el("label", { class: "field" }, el("span", { text: "보낼 화면" }), layout),
+    // 사용자 이름·암호와 트위치 대역폭 시험 모드(output-more.js).
+    ...more.nodes,
     s.vertical ? null : el("p", { class: "hint", text: "세로 화면으로 보내려면 설정 › 영상에서 '세로 화면도 함께 출력'을 켜세요." }),
     el("p", { class: "hint", text: "스트림 키는 이 PC 의 Windows 계정으로만 풀 수 있게 잠가서 저장합니다." }),
     error,
@@ -867,8 +722,10 @@ function editTarget(target = null) {
           key: key.value || null,
           layout: layout.value,
           enabled: target?.enabled ?? true,
+          platform: target?.platform ?? "",
         });
         renderTargets();
+        await more.save(state.targets);
       } catch (e) {
         error.textContent = String(e);
         return false;
@@ -882,13 +739,16 @@ $("btn-add-target").addEventListener("click", () => editTarget());
 
 // ── 송출과 녹화 ──────────────────────────────────────────────────────
 
-function checkBeforeLive() {
+// `quiet` 는 설정에서 "송출 전 확인"을 껐을 때다. 송출할 수 없는 문제가 없으면 창을 띄우지 않는다.
+function checkBeforeLive(quiet = false, tiktok = false) {
   const now = performance.now();
   const signals = new Map([...meters].map(([uuid, m]) => [uuid, {
     silent: now - lastMeterRead < 1000 && now - Math.max(m.since, m.signal) >= 5000,
     hot: now - m.peak < 5000,
   }]));
-  const report = inspectBroadcast(state.snap, state.targets, state.prefs, signals);
+  const targets = tiktok ? [{ name: "TikTok", layout: "main", enabled: true, streamlabs: true }] : state.targets;
+  const report = inspectBroadcast(state.snap, targets, state.prefs, signals);
+  if (quiet && !report.errors.length) return Promise.resolve(true);
   const body = el("div", { class: "checklist" },
     el("h3", { text: "출력 장면 · " + report.scene }),
     ...report.destinations.map(d => el("div", { class: "check-dest" },
@@ -903,16 +763,17 @@ function checkBeforeLive() {
     let accepted = false;
     const buttons = [{ label: "돌아가기" }];
     if (!report.errors.length) buttons.push({
-      label: report.destinations.length + "곳에 송출 시작", key: true, run: () => { accepted = true; },
+      label: tiktok ? "TikTok 송출 설정" : report.destinations.length + "곳에 송출 시작", key: true, run: () => { accepted = true; },
     });
     openModal({ title: "송출 전 확인", body, buttons, onClose: () => resolve(accepted) });
   });
 }
 
-async function toggleStream() {
+async function toggleStream(event) {
   if (state.starting || isModalOpen() || !state.snap) return;
   if (state.snap.streaming) {
-    if (!(await confirmBox("송출 중지", "연결된 모든 대상의 송출을 중지할까요? 녹화는 계속됩니다.", "송출 중지"))) return;
+    const asks = state.general?.confirm_stream_stop !== false;
+    if (asks && !(await confirmBox("송출 중지", "연결된 모든 대상의 송출을 중지할까요? 녹화는 계속됩니다.", "송출 중지"))) return;
     if (!state.snap.streaming) return;
     state.starting = true;
     $("btn-live").disabled = true;
@@ -922,7 +783,12 @@ async function toggleStream() {
     render();
     return;
   }
-  if (!(await checkBeforeLive())) return;
+  if (offerTikTok(state.streamlabs, state.targets)) {
+    if (event?.currentTarget === $("inspect") && !(await checkBeforeLive(false, true))) return;
+    return openStreamlabs();
+  }
+  if (!(await checkBeforeLive(state.general?.confirm_stream_start === false))) return;
+  if (state.starting || state.snap.streaming) return;
   state.starting = true;
   render();
   say("서버에 연결하는 중…");
@@ -946,15 +812,20 @@ async function toggleRecord(force = false) {
   state.recordingBusy = true;
   try {
     render();
-    await recordAction();
+    await recordAction(force);
   } finally {
     state.recordingBusy = false;
     render();
   }
 }
 
-async function recordAction() {
+async function recordAction(force = false) {
   if (state.snap.recording) {
+    // 설정에서 켰을 때만 묻는다. 출력 타이머(`force`)가 멈출 때는 묻지 않는다.
+    if (!force && state.general?.confirm_record_stop) {
+      if (!(await confirmBox("녹화 중지", "녹화를 멈추고 파일을 저장할까요?", "녹화 중지"))) return;
+      if (!state.snap.recording) return;
+    }
     try {
       const both = state.snap.dual_recording;
       const stopped = await invoke("record_stop");
@@ -986,7 +857,7 @@ async function extraOutput(cmd) {
     const camera = cmd === "camera_toggle";
     const enabled = !(camera ? state.snap.camera_active : state.snap.replay_seconds);
     if (await call(cmd, { enabled })) {
-      if (camera) say(enabled ? "기본 화면 전송 중 · 다른 앱에서 OBS Virtual Camera를 선택하세요. 소리는 따로 설정하세요." : "가상 카메라를 중지했습니다.");
+      if (camera) say(enabled ? `${cameraLabel()} 전송 중 · 다른 앱에서 OBS Virtual Camera를 선택하세요. 소리는 따로 설정하세요.` : "가상 카메라를 중지했습니다.");
       else say(enabled ? "기본 화면의 최근 " + state.snap.replay_seconds + "초를 보관합니다." : "다시보기 버퍼를 비웠습니다.");
     }
   } finally {
@@ -998,21 +869,13 @@ async function extraOutput(cmd) {
 $("btn-replay").onclick = () => extraOutput("replay_toggle");
 $("btn-clip").onclick = () => extraOutput("replay_save");
 $("btn-camera").onclick = () => extraOutput("camera_toggle");
+$("btn-camera-out").onclick = () => openCameraOutput();
 
 $("btn-live").addEventListener("click", toggleStream);
 $("inspect").addEventListener("click", toggleStream);
 $("btn-rec").addEventListener("click", () => toggleRecord());
 
-// ── 장면 전환 ────────────────────────────────────────────────────────
-
-async function initTransition() {
-  const kinds = await transitionKinds();
-  $("transition-kind").replaceChildren(...kinds.map((k) => el("option", { value: k.id, text: k.name })));
-  transitionReady = true;
-  const send = () => call("transition_set", { kind: $("transition-kind").value, ms: Math.max(0, Math.round(Number($("transition-ms").value) || 0)) });
-  $("transition-kind").addEventListener("change", send);
-  $("transition-ms").addEventListener("change", send);
-}
+// 장면 전환 칸(전환 목록, T 바, 빠른 전환)은 transitions.js 가 맡는다.
 
 // ── 유케 오버레이 ────────────────────────────────────────────────────
 
@@ -1052,39 +915,52 @@ for (const b of document.querySelectorAll(".rail-item[data-page]")) {
   b.addEventListener("click", () => showPage(b.dataset.page));
 }
 
-// 단축키 동작의 목록과 처리는 화면 몫이다. 엔진은 저장된 이름을 그대로 돌려준다.
-listen("hotkey", async (e) => {
-  const s = state.snap;
-  if (!s) return;
-  const action = String(e.payload);
+// 단축키는 엔진 쪽(src/actions.rs 의 표)이 바로 실행한다. 어느 화면에 있든, 팝업이 떠 있든 된다.
+// 화면은 결과만 받아 알린다(general.js 의 "hotkey-done").
 
-  // 어느 화면에 있든, 팝업이 떠 있든 바로 되는 동작
-  if (action === "screenshot") return void screenshot();
-  const scene = /^scene[:_](\d+)$/.exec(action); // 예전 이름 scene_1 도 받는다
-  if (scene) {
-    const idx = Number(scene[1]) - 1;
-    if (idx < s.scenes.length) call("scene_select", { idx }).then(afterSelection);
-    return;
-  }
-  if (action.startsWith("mute:")) {
-    const audio = s.audio.find((a) => a.uuid === action.slice(5));
-    if (audio) call("audio_mute", { uuid: audio.uuid, muted: !audio.muted });
-    return;
-  }
-  if (action.startsWith("vis:")) {
-    // 지금 장면에서 그 이름의 항목을 보이거나 숨긴다.
-    const name = action.slice(4);
-    for (const it of s.items.filter((x) => x.name === name)) {
-      await call("item_visible", { id: it.id, on: !it.visible });
-    }
-    return;
-  }
+// ── OBS 플러그인·스크립트가 시킨 일 ──────────────────────────────────
+// 원격 조종 프로그램이나 스크립트가 "이 소스의 설정 창을 열어라" 같은 일을 시키면 엔진이 알려 준다.
 
-  if (isModalOpen() || state.page !== "live") return;
-  if (action === "toggle_stream") toggleStream();
-  else if (action === "toggle_record") toggleRecord();
-  else if (["camera_toggle", "replay_toggle", "replay_save"].includes(action)) extraOutput(action);
-  else if (action === "take_scene" && !$("take").hidden && !$("take").disabled) $("take").click();
+/** 장면 항목을 번호로, 없으면 소스로 찾는다. 묶음 안의 항목도 본다. */
+function findItem(items, item, uuid) {
+  const all = (items ?? []).flatMap((i) => [i, ...(i.children ?? [])]);
+  return all.find((i) => item > 0 && i.id === item) ?? all.find((i) => i.uuid === uuid);
+}
+
+listen("compat-open", async (e) => {
+  const { what, uuid, item } = e.payload ?? {};
+  if (!uuid || !state.snap) return;
+  showPage("live");
+  if (what === "transform") {
+    const found = findItem(state.snap.items, Number(item) || 0, uuid);
+    if (!found) return say("그 소스는 지금 장면에 없어 변형 창을 열지 못했습니다.", true);
+    await selectItem(found.id);
+    openTransform();
+  } else {
+    // 속성은 설정 칸에서, 필터는 필터 탭에서 다룬다(상호작용은 엔진이 따로 창을 띄운다).
+    openDrawer(uuid, what === "filters" ? "filters" : "props");
+  }
+});
+
+listen("targets-changed", async () => {
+  try {
+    state.targets = await invoke("targets_get");
+    renderTargets();
+    renderChannels();
+  } catch (e) {
+    fail(e);
+  }
+});
+
+listen("prefs-changed", async () => {
+  try {
+    state.prefs = await invoke("prefs_get");
+    apply(await invoke("snapshot"));
+    loadStudioPrefs();
+    syncAutoScene();
+  } catch (e) {
+    fail(e);
+  }
 });
 
 // ── 다른 모듈에 내주는 도우미 ────────────────────────────────────────
@@ -1097,6 +973,8 @@ Object.assign(app, {
   render,
   reselect,
   afterSelection,
+  // 고른 소스가 바뀐 뒤 열려 있는 설정 칸을 따라가게 한다(lists.js).
+  syncDrawer: syncDrawerToSelection,
   resetSelection: () => {
     setBox(null);
     closeDrawer();
@@ -1105,7 +983,9 @@ Object.assign(app, {
   openDrawer,
   addSource,
   renderTargets,
+  editTarget,
   toggleRecord,
+  syncVisibility,
   // 설정을 저장하거나 프로필을 바꾼 뒤: 자동 장면 전환 감시를 설정에 맞춘다.
   prefsChanged: () => syncAutoScene(),
 });
@@ -1113,7 +993,12 @@ Object.assign(app, {
 // 단추 연결은 바로 한다. 엔진 상태가 필요한 것(initOutputs, initPlatforms)은 start() 에서 한다.
 initEditing();
 initSettings();
+// 녹화 단추 옆의 일시 정지·나누기·챕터 단추.
+initRecordMore();
 initDecor();
+// 믹서와 전환 칸은 첫 그리기(render) 전에 단추와 T 바를 만들어 두어야 한다.
+initMixer();
+initTransitions();
 
 // ── 시작 ─────────────────────────────────────────────────────────────
 
@@ -1129,15 +1014,23 @@ async function tick() {
 
 async function start() {
   try {
-    [state.prefs, state.targets] = await Promise.all([invoke("prefs_get"), invoke("targets_get")]);
+    [state.prefs, state.targets, state.streamlabs] = await Promise.all([
+      invoke("prefs_get"), invoke("targets_get"), invoke("streamlabs_available").catch(() => false),
+    ]);
     apply(await invoke("snapshot"));
-    await initTransition();
+    // 믹서 배치·미터·스튜디오 모드 옵션(설정의 studio 칸). 읽으면 알아서 다시 그린다.
+    await loadStudioPrefs();
+    // 미리보기 확대 단추와 붙기 설정(view.js). 엔진이 뜬 뒤에 설정을 읽는다.
+    await initView({ canvas, refit: fitPreview, onError: fail });
     render();
     fitPreview();
     syncVisibility();
     probeYukke();
     initOutputs();
     initPlatforms();
+    initUpdate();
+    bootGeneral();
+    initDocks();
     setInterval(tick, 1000);
     setInterval(probeYukke, 5000);
   } catch (e) {

@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail};
 
 use crate::audio::{all_inputs, channel_source};
 use crate::raw::{cs, obs, Data, DataArray, Source};
-use crate::{drain_destroy_queue, new_scene, unique_name, Engine, VERTICAL_SUFFIX};
+use crate::{drain_destroy_queue, frontend, new_scene, unique_name, Engine, VERTICAL_SUFFIX};
 
 /// OBS 가 늘 켜져 있는 소리 장치를 저장하는 이름과 자리 번호.
 const GLOBAL_AUDIO: [(&str, u32); 6] = [
@@ -79,6 +79,12 @@ impl Engine {
         }
         .ok_or_else(|| anyhow!("소스를 저장하지 못했습니다."))?;
         root.set_array("sources", &sources);
+        // 전환 목록, 지금 고른 전환, 빠른 전환(OBS 와 같은 이름으로 적는다).
+        self.save_transitions(&root);
+        // 플러그인이 장면 묶음에 같이 적어 두는 자료(OBS 와 같은 자리).
+        let modules = Data::new();
+        frontend::run_saves(&modules, true);
+        root.set_obj("modules", &modules);
 
         let saved = unsafe {
             obs::obs_data_save_json_safe(
@@ -120,9 +126,14 @@ impl Engine {
             }
         }
 
+        frontend::fire(frontend::event::SCENE_COLLECTION_CHANGING);
+        frontend::fire(frontend::event::SCENE_COLLECTION_CLEANUP);
         self.clear_all();
+        let modules = root.get_obj("modules").unwrap_or_default();
+        frontend::run_preloads(&modules);
         let mut loaded: Vec<Source> = Vec::new();
-        unsafe {
+        // 소스는 OBS 처럼 화면 스레드에서 만든다(`Source::create` 의 설명 참고).
+        crate::ui::run_sync(|| unsafe {
             obs::obs_load_sources(
                 sources.as_ptr(),
                 Some(on_loaded),
@@ -135,7 +146,7 @@ impl Engine {
                     }
                 }
             }
-        }
+        });
 
         // 세로 화면용 짝은 목록에 내놓지 않고 살려만 둔다.
         let names: Vec<String> = loaded.iter().map(Source::name).collect();
@@ -157,8 +168,10 @@ impl Engine {
             }
         }
         self.scenes.append(&mut rest);
+        // 여기서부터 실패해도 "곧 바꾼다"는 이미 알렸다. 플러그인이 기다리지 않게 "다 바꿨다"로 짝을 맞춘다.
+        let changed = |_: &anyhow::Error| frontend::fire(frontend::event::SCENE_COLLECTION_CHANGED);
         if self.scenes.is_empty() {
-            self.scenes.push(new_scene(&unique_name("장면 1"))?);
+            self.scenes.push(new_scene(&unique_name("장면 1")).inspect_err(changed)?);
         }
         let current = root.get_str("current_scene");
         self.current = self
@@ -168,21 +181,46 @@ impl Engine {
             .unwrap_or(0);
         if self.vertical.is_some() {
             for idx in 0..self.scenes.len() {
-                self.ensure_vertical_scene(idx)?;
+                self.ensure_vertical_scene(idx).inspect_err(changed)?;
             }
         }
+        // 전환 목록은 묶음마다 다르다. 방송 장면을 걸기 전에 되살린다.
+        self.load_transitions(&root);
         self.apply_program(false);
+        frontend::run_saves(&modules, false);
+        self.frontend_sync();
+        frontend::fire(frontend::event::SCENE_COLLECTION_CHANGED);
+        // 화면이 이 값이 바뀐 것을 보고 "없는 파일"이 있는지 확인한다.
+        self.edits.loads += 1;
         Ok(())
     }
 
     /// 처음 켰을 때의 장면: 화면 캡처 하나, 데스크톱 소리, 마이크.
     pub fn default_collection(&mut self) -> anyhow::Result<()> {
+        // 쓰던 묶음을 버리고 새 묶음으로 갈아타는 것이면(프로그램을 켜는 중이 아니면) 플러그인에 알린다.
+        // OBS 도 새 장면 모음을 만들 때 "곧 바꾼다 → 치운다 → 다 바꿨다"를 알린다.
+        let switching = frontend::loaded();
+        if switching {
+            frontend::fire(frontend::event::SCENE_COLLECTION_CHANGING);
+            frontend::fire(frontend::event::SCENE_COLLECTION_CLEANUP);
+        }
         self.clear_all();
+        let made = self.default_scenes();
+        if switching {
+            self.frontend_sync();
+            frontend::fire(frontend::event::SCENE_COLLECTION_CHANGED);
+        }
+        made
+    }
+
+    fn default_scenes(&mut self) -> anyhow::Result<()> {
         self.scenes.push(new_scene(&unique_name("장면 1"))?);
         self.current = 0;
         if self.vertical.is_some() {
             self.ensure_vertical_scene(0)?;
         }
+        // 새 묶음은 기본 전환(자르기, 페이드)만 가지고 시작한다.
+        self.load_transitions(&Data::new());
         self.apply_program(false);
         if let Err(e) = self.add_source("monitor_capture", "화면 캡처", None) {
             log::warn!("화면 캡처를 넣지 못했다: {e:#}");
@@ -199,6 +237,7 @@ impl Engine {
 
     /// 장면과 소스를 모두 지운다.
     pub(crate) fn clear_all(&mut self) {
+        frontend::forget_sources();
         self.selected = 0;
         {
             let mut state = self.shared.lock();
@@ -218,6 +257,11 @@ impl Engine {
                 obs::obs_transition_clear(v.transition.ptr());
             }
         }
+        // 걸려 있지 않은 전환도 마지막에 보여 준 장면을 붙잡고 있다. 모두 놓게 한다.
+        self.release_transition_scenes();
+        // 방송에 내보내던 장면 사본도 놓는다. 사본은 소스를 붙잡고 있어서, 들고 있으면 아래에서 지운 소스가
+        // 살아남아 같은 이름·같은 uuid 로 다시 불러올 것과 부딪힌다(불러오다 프로그램이 죽었다).
+        self.drop_copies();
         for scene in self.scenes.drain(..).chain(self.held.drain(..)) {
             scene.remove();
         }

@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
+use crate::geom::{self, Rect, ViewSpec};
 use crate::raw::{obs, SendPtr, Source, M4, V4};
 
 /// 미리보기가 놓일 자리. 부모 창 안쪽 기준, 실제 화소 단위.
@@ -51,6 +52,30 @@ pub struct PreviewState {
     pub safe: bool,
     /// 끌어 옮기는 동안 보여 줄 맞춤선: (세로선인지, 캔버스 좌표).
     pub guides: Vec<(bool, f32)>,
+    /// 고른 항목 전부(묶음 안의 항목은 `child_key`). `item` 이 0 이면 쓰지 않는다.
+    pub items: Vec<i64>,
+    /// 확대·이동 상태. 기본은 창에 맞춤.
+    pub view: ViewSpec,
+    /// 끌어서 여럿을 고르는 네모(캔버스 좌표 `[x0, y0, x1, y1]`).
+    pub band: Option<[f32; 4]>,
+    /// 고른 항목과 화면 가장자리 사이의 거리를 보여 줄지.
+    pub spacing: bool,
+    /// 마우스가 올라가 있는 항목(고르지 않은 것). 0 이면 없음.
+    pub hover: i64,
+    /// 테두리 색: 고른 항목, 자른 쪽, 마우스를 올린 항목. 설정의 접근성 칸에서 바꾼다.
+    pub select_color: V4,
+    pub crop_color: V4,
+    pub hover_color: V4,
+}
+
+/// `#RRGGBB` 글자를 불투명한 색으로 바꾼다. 모양이 다르면 None.
+pub fn parse_color(hex: &str) -> Option<V4> {
+    let hex = hex.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let part = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok().map(|v| v as f32 / 255.0);
+    Some(V4([part(0)?, part(2)?, part(4)?, 1.0]))
 }
 
 impl PreviewState {
@@ -69,6 +94,8 @@ impl PreviewState {
         }
         self.scene = scene;
         self.staged = staged;
+        // 장면이 바뀌면 마우스 아래에 있던 항목은 더 이상 그 항목이 아니다.
+        self.hover = 0;
     }
 }
 
@@ -83,6 +110,14 @@ impl PreviewShared {
                 item: 0,
                 safe: false,
                 guides: Vec::new(),
+                items: Vec::new(),
+                view: ViewSpec::default(),
+                band: None,
+                spacing: false,
+                hover: 0,
+                select_color: EDGE,
+                crop_color: CROP_EDGE,
+                hover_color: HOVER_EDGE,
             }),
         })
     }
@@ -302,9 +337,19 @@ impl Drop for Preview {
     }
 }
 
-/// 테두리 색(유케 강조색 #D90038).
+/// 테두리 색(유케 강조색 #D90038). 설정에서 바꾸기 전의 기본값이다.
 const EDGE: V4 = V4([0.851, 0.0, 0.22, 1.0]);
+/// 자른 쪽 테두리(#00FF00)와 마우스를 올린 항목의 테두리(#007FFF). OBS 의 기본값과 같다.
+const CROP_EDGE: V4 = V4([0.0, 1.0, 0.0, 1.0]);
+const HOVER_EDGE: V4 = V4([0.0, 0.498, 1.0, 1.0]);
 const KNOB: V4 = V4([1.0, 1.0, 1.0, 1.0]);
+
+/// 항목의 어느 쪽이 잘려 있는지: 위, 오른쪽, 아래, 왼쪽(테두리를 그리는 순서와 같다).
+unsafe fn cropped_sides(item: *mut obs::obs_sceneitem_t) -> [bool; 4] {
+    let mut crop: obs::obs_sceneitem_crop = std::mem::zeroed();
+    obs::obs_sceneitem_get_crop(item, &mut crop);
+    [crop.top > 0, crop.right > 0, crop.bottom > 0, crop.left > 0]
+}
 
 unsafe extern "C" fn draw(param: *mut c_void, cx: u32, cy: u32) {
     let shared = &*(param as *const PreviewShared);
@@ -323,15 +368,17 @@ unsafe extern "C" fn draw(param: *mut c_void, cx: u32, cy: u32) {
         return;
     }
     let (bw, bh) = (ovi.base_width as f32, ovi.base_height as f32);
-    let scale = (cx as f32 / bw).min(cy as f32 / bh);
+    // 창에 맞춤이면 가운데에 꽉 차게, 확대해 두었으면 그 배율과 민 거리대로 그린다.
+    let view = geom::view_of((cx as f32, cy as f32), (bw, bh), &state.view);
+    let scale = view.scale;
     let (w, h) = (bw * scale, bh * scale);
 
     obs::gs_viewport_push();
     obs::gs_projection_push();
     obs::gs_ortho(0.0, bw, 0.0, bh, -100.0, 100.0);
     obs::gs_set_viewport(
-        ((cx as f32 - w) / 2.0).round() as i32,
-        ((cy as f32 - h) / 2.0).round() as i32,
+        view.x.round() as i32,
+        view.y.round() as i32,
         w.round().max(1.0) as i32,
         h.round().max(1.0) as i32,
     );
@@ -344,20 +391,42 @@ unsafe extern "C" fn draw(param: *mut c_void, cx: u32, cy: u32) {
     } else {
         obs::obs_render_main_texture_src_color_only();
     }
-    if state.item != 0 {
+    let select = Edges { edge: state.select_color, crop: state.crop_color };
+    // 마우스를 올린 항목은 고르기 전에 테두리만 보여 준다. 이미 고른 것이면 고른 테두리가 대신한다.
+    if state.hover != 0 && state.hover != state.item && !state.items.contains(&state.hover) {
         if let Some(scene) = &state.scene {
-            let scene = obs::obs_scene_from_source(scene.ptr());
-            let item = if scene.is_null() {
-                ptr::null_mut()
-            } else {
-                obs::obs_scene_find_sceneitem_by_id(scene, state.item)
-            };
+            let item = crate::items::find_item(scene, state.hover);
             if !item.is_null() {
-                let mut m = M4::default();
-                obs::obs_sceneitem_get_box_transform(item, m.as_obs());
-                draw_selection(&m, scale);
+                let hover = Edges { edge: state.hover_color, crop: state.hover_color };
+                draw_selection(&crate::items::canvas_box(scene, item), scale, false, &hover, [false; 4]);
             }
         }
+    }
+    if state.item != 0 {
+        if let Some(scene) = &state.scene {
+            // 같이 고른 것은 테두리만, 대표로 고른 것은 손잡이까지 그린다.
+            for &key in state.items.iter().filter(|&&key| key != state.item) {
+                let item = crate::items::find_item(scene, key);
+                if !item.is_null() {
+                    draw_selection(&crate::items::canvas_box(scene, item), scale, false, &select, cropped_sides(item));
+                }
+            }
+            let item = crate::items::find_item(scene, state.item);
+            if !item.is_null() {
+                let m = crate::items::canvas_box(scene, item);
+                draw_selection(&m, scale, true, &select, cropped_sides(item));
+                if state.spacing && state.items.len() <= 1 {
+                    draw_spacing(&m, bw, bh, scale);
+                }
+            }
+        }
+    }
+    if let Some([x0, y0, x1, y1]) = state.band {
+        let (l, t, r, b) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+        // 고르는 네모의 속은 테두리 색을 옅게 깐다.
+        let [red, green, blue, _] = state.select_color.0;
+        fill(&V4([red, green, blue, BAND_ALPHA]), &[[l, t, r, b]]);
+        fill(&state.select_color, &outline(l, t, r, b, 1.0 / scale));
     }
     if state.safe {
         draw_safe_area(bw, bh, scale);
@@ -374,6 +443,27 @@ unsafe extern "C" fn draw(param: *mut c_void, cx: u32, cy: u32) {
             .collect();
         fill(&GUIDE, &quads);
     }
+    if state.view.fixed {
+        // 확대해서 화면이 창 밖으로 나갔으면 어디를 보고 있는지 가장자리에 막대로 보여 준다.
+        // 창의 화소를 그대로 좌표로 쓴다.
+        let (fx, fy) = (cx as f32, cy as f32);
+        obs::gs_ortho(0.0, fx, 0.0, fy, -100.0, 100.0);
+        obs::gs_set_viewport(0, 0, cx as i32, cy as i32);
+        let mut bars: Vec<[f32; 4]> = Vec::new();
+        if let Some((start, len)) = geom::scroll_thumb(fx, w, view.x) {
+            bars.push([start, fy - 5.0, start + len, fy - 1.0]);
+        }
+        if let Some((start, len)) = geom::scroll_thumb(fy, h, view.y) {
+            bars.push([fx - 5.0, start, fx - 1.0, start + len]);
+        }
+        if !bars.is_empty() {
+            fill(&SAFE, &bars);
+        }
+    }
+    // 다음 영상 변환 패스는 자체 정점 버퍼 없이 그린다. 미리보기의
+    // 선택 테두리와 안내선에 쓴 버퍼를 D3D11에 남기지 않는다.
+    obs::gs_load_vertexbuffer(ptr::null_mut());
+    obs::gs_load_indexbuffer(ptr::null_mut());
     obs::gs_projection_pop();
     obs::gs_viewport_pop();
 }
@@ -441,8 +531,96 @@ unsafe fn draw_safe_area(bw: f32, bh: f32, scale: f32) {
     fill(&SAFE, &quads);
 }
 
-/// 고른 항목의 테두리와 손잡이 8개. 좌표는 캔버스 단위, 굵기는 화면 화소 기준으로 맞춘다.
-unsafe fn draw_selection(m: &M4, scale: f32) {
+/// 끌어서 고르는 네모의 속이 비치는 정도.
+const BAND_ALPHA: f32 = 0.18;
+/// 거리 표시 색(밝은 초록). 맞춤선·테두리와 구별된다.
+const SPACING: V4 = V4([0.45, 1.0, 0.55, 1.0]);
+
+/// 회전 손잡이가 네모 위쪽 가운데에서 떨어져 있는 거리(화면 화소). 화면(JS)의 값과 같아야 한다.
+pub const ROTATE_ARM: f32 = 26.0;
+
+/// 일곱 토막 숫자: 위, 오른쪽 위, 오른쪽 아래, 아래, 왼쪽 아래, 왼쪽 위, 가운데.
+const DIGITS: [u8; 10] = [
+    0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110, 0b1101101, 0b1111101, 0b0000111, 0b1111111,
+    0b1101111,
+];
+
+/// 숫자 `value` 를 `(x, y)` 를 가운데로 해서 그릴 네모들. `unit` 은 화면 화소 하나의 캔버스 길이다.
+/// 글꼴 없이 토막 숫자로 그린다(그리기 콜백 안에서는 글자 소스를 만들 수 없다).
+fn digit_quads(value: u32, x: f32, y: f32, unit: f32) -> Vec<[f32; 4]> {
+    let text = value.to_string();
+    let (w, h, t, gap) = (6.0 * unit, 10.0 * unit, 1.5 * unit, 3.0 * unit);
+    let total = text.len() as f32 * w + (text.len() as f32 - 1.0) * gap;
+    let mut left = x - total / 2.0;
+    let top = y - h / 2.0;
+    let mut out = Vec::new();
+    for ch in text.bytes() {
+        let bits = DIGITS[(ch - b'0') as usize];
+        let (r, mid, bottom) = (left + w, top + h / 2.0, top + h);
+        let parts = [
+            [left, top, r, top + t],
+            [r - t, top, r, mid],
+            [r - t, mid, r, bottom],
+            [left, bottom - t, r, bottom],
+            [left, mid, left + t, bottom],
+            [left, top, left + t, mid],
+            [left, mid - t / 2.0, r, mid + t / 2.0],
+        ];
+        for (n, part) in parts.iter().enumerate() {
+            if bits & (1 << n) != 0 {
+                out.push(*part);
+            }
+        }
+        left += w + gap;
+    }
+    out
+}
+
+/// 고른 항목에서 화면 네 가장자리까지의 거리를 선과 숫자(캔버스 화소)로 보여 준다.
+/// 항목이 화면 밖으로 나간 쪽은 그리지 않는다.
+unsafe fn draw_spacing(m: &M4, bw: f32, bh: f32, scale: f32) {
+    let corners = [m.apply(0.0, 0.0), m.apply(1.0, 0.0), m.apply(1.0, 1.0), m.apply(0.0, 1.0)];
+    let Some(own) = Rect::around(&corners) else {
+        return;
+    };
+    let unit = 1.0 / scale;
+    let half = unit / 2.0;
+    let (cx, cy) = (own.cx().clamp(0.0, bw), own.cy().clamp(0.0, bh));
+    let mut lines: Vec<[f32; 4]> = Vec::new();
+    let mut digits: Vec<[f32; 4]> = Vec::new();
+    // (거리, 선, 숫자 자리)
+    let sides = [
+        (own.l, [0.0, cy - half, own.l, cy + half], (own.l / 2.0, cy - 9.0 * unit)),
+        (bw - own.r, [own.r, cy - half, bw, cy + half], ((own.r + bw) / 2.0, cy - 9.0 * unit)),
+        (own.t, [cx - half, 0.0, cx + half, own.t], (cx + 16.0 * unit, own.t / 2.0)),
+        (bh - own.b, [cx - half, own.b, cx + half, bh], (cx + 16.0 * unit, (own.b + bh) / 2.0)),
+    ];
+    for (gap, line, at) in sides {
+        // 너무 좁으면 숫자가 겹쳐서 읽을 수 없다.
+        if gap < 1.0 {
+            continue;
+        }
+        lines.push(line);
+        if gap * scale >= 24.0 {
+            digits.extend(digit_quads(gap.round() as u32, at.0, at.1, unit));
+        }
+    }
+    if !lines.is_empty() {
+        fill(&SPACING, &lines);
+        fill(&SPACING, &digits);
+    }
+}
+
+/// 테두리를 그릴 색: 보통 쪽과 잘린 쪽.
+struct Edges {
+    edge: V4,
+    crop: V4,
+}
+
+/// 고른 항목의 테두리. `primary` 면 손잡이 8개와 회전 손잡이도 그린다.
+/// `cropped` 는 잘린 쪽(위, 오른쪽, 아래, 왼쪽)이고, 그쪽 변은 자르기 색으로 그린다(OBS 와 같다).
+/// 좌표는 캔버스 단위, 굵기는 화면 화소 기준으로 맞춘다.
+unsafe fn draw_selection(m: &M4, scale: f32, primary: bool, colors: &Edges, cropped: [bool; 4]) {
     let solid = obs::obs_get_base_effect(obs::obs_base_effect_OBS_EFFECT_SOLID);
     if solid.is_null() {
         return;
@@ -460,22 +638,33 @@ unsafe fn draw_selection(m: &M4, scale: f32) {
     ];
     let half = 1.0 / scale; // 굵기 2 화소
     let knob = 5.0 / scale;
-    let mut knobs = Vec::with_capacity(8);
-    for i in 0..4 {
-        let (a, b) = (corners[i], corners[(i + 1) % 4]);
-        knobs.push(a);
-        knobs.push(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
+    let mut knobs = Vec::with_capacity(9);
+    // 회전 손잡이: 위쪽 가운데에서 바깥으로 뻗은 짧은 선과 그 끝의 손잡이.
+    let mut arm: Option<((f32, f32), (f32, f32))> = None;
+    if primary {
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            knobs.push(a);
+            knobs.push(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
+        }
+        let top = ((corners[0].0 + corners[1].0) / 2.0, (corners[0].1 + corners[1].1) / 2.0);
+        let centre = m.apply(0.5, 0.5);
+        let (ux, uy) = (top.0 - centre.0, top.1 - centre.1);
+        let len = (ux * ux + uy * uy).sqrt();
+        if len > 1e-3 {
+            let reach = ROTATE_ARM / scale;
+            let tip = (top.0 + ux / len * reach, top.1 + uy / len * reach);
+            arm = Some((top, tip));
+            knobs.push(tip);
+        }
     }
 
-    obs::gs_effect_set_vec4(color, EDGE.as_obs());
-    obs::gs_technique_begin(tech);
-    obs::gs_technique_begin_pass(tech, 0);
-    for i in 0..4 {
-        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+    // 변 하나를 굵기 있는 띠로 그린다.
+    let line = |a: (f32, f32), b: (f32, f32)| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len = (dx * dx + dy * dy).sqrt();
         if len < 1e-3 {
-            continue;
+            return;
         }
         let (nx, ny) = (-dy / len * half, dx / len * half);
         obs::gs_render_start(true);
@@ -484,12 +673,33 @@ unsafe fn draw_selection(m: &M4, scale: f32) {
         obs::gs_vertex2f(b.0 + nx, b.1 + ny);
         obs::gs_vertex2f(b.0 - nx, b.1 - ny);
         obs::gs_render_stop(obs::gs_draw_mode_GS_TRISTRIP);
+    };
+
+    obs::gs_effect_set_vec4(color, colors.edge.as_obs());
+    obs::gs_technique_begin(tech);
+    obs::gs_technique_begin_pass(tech, 0);
+    for i in (0..4).filter(|&i| !cropped[i]) {
+        line(corners[i], corners[(i + 1) % 4]);
+    }
+    if let Some((a, b)) = arm {
+        line(a, b);
     }
     for &(x, y) in &knobs {
         square(x, y, knob);
     }
     obs::gs_technique_end_pass(tech);
     obs::gs_technique_end(tech);
+
+    if cropped.contains(&true) {
+        obs::gs_effect_set_vec4(color, colors.crop.as_obs());
+        obs::gs_technique_begin(tech);
+        obs::gs_technique_begin_pass(tech, 0);
+        for i in (0..4).filter(|&i| cropped[i]) {
+            line(corners[i], corners[(i + 1) % 4]);
+        }
+        obs::gs_technique_end_pass(tech);
+        obs::gs_technique_end(tech);
+    }
 
     obs::gs_effect_set_vec4(color, KNOB.as_obs());
     obs::gs_technique_begin(tech);
@@ -508,4 +718,33 @@ unsafe fn square(x: f32, y: f32, r: f32) {
     obs::gs_vertex2f(x - r, y + r);
     obs::gs_vertex2f(x + r, y + r);
     obs::gs_render_stop(obs::gs_draw_mode_GS_TRISTRIP);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_are_read_from_hex() {
+        assert_eq!(parse_color("#FF0000"), Some(V4([1.0, 0.0, 0.0, 1.0])));
+        assert_eq!(parse_color(" #00ff00 "), Some(V4([0.0, 1.0, 0.0, 1.0])));
+        let blue = parse_color("#007FFF").unwrap();
+        assert!((blue.0[1] - 127.0 / 255.0).abs() < 1e-6);
+        assert_eq!(blue.0[3], 1.0);
+    }
+
+    #[test]
+    fn broken_colors_are_refused() {
+        for bad in ["", "#", "FF0000", "#FF00", "#GG0000", "#FF00000", "#가나"] {
+            assert_eq!(parse_color(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn default_colors_match_the_settings_defaults() {
+        // 설정의 기본값(general_more.rs 의 Colors)과 같아야 처음 켰을 때 색이 튀지 않는다.
+        assert_eq!(parse_color("#00FF00"), Some(CROP_EDGE));
+        let edge = parse_color("#D90038").unwrap();
+        assert!(edge.0.iter().zip(EDGE.0).all(|(a, b)| (a - b).abs() < 0.01));
+    }
 }

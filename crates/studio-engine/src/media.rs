@@ -206,6 +206,9 @@ impl Engine {
                 "pause" => obs::obs_source_media_play_pause(source.ptr(), true),
                 "restart" => obs::obs_source_media_restart(source.ptr()),
                 "stop" => obs::obs_source_media_stop(source.ptr()),
+                // 재생 목록(VLC 소스)의 다음·이전 항목. 목록이 없는 소스는 아무 일도 하지 않는다.
+                "next" => obs::obs_source_media_next(source.ptr()),
+                "previous" => obs::obs_source_media_previous(source.ptr()),
                 "seek" => {
                     let duration = obs::obs_source_media_get_duration(source.ptr()).max(0);
                     obs::obs_source_media_set_time(source.ptr(), value.clamp(0, duration));
@@ -218,6 +221,7 @@ impl Engine {
 
     /// 남은 디스크 공간을 볼 폴더를 정한다(녹화 폴더).
     pub fn set_stats_dir(&mut self, dir: &Path) {
+        crate::frontend::set_record_dir(dir);
         self.usage.set_dir(dir);
     }
 
@@ -228,24 +232,45 @@ impl Engine {
             _ => ptr::null_mut(),
         };
         let (width, height) = self.canvas_size(if canvas.is_null() { Layout::Main } else { Layout::Vertical });
-        let pixels = unsafe { grab(canvas, width, height) }?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("폴더를 만들지 못했습니다: {}", dir.display()))?;
-        }
-        let file = File::create(path).with_context(|| format!("파일을 만들지 못했습니다: {}", path.display()))?;
-        let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().context("PNG 를 쓰지 못했습니다")?;
-        writer.write_image_data(&pixels).context("PNG 를 쓰지 못했습니다")?;
-        writer.finish().context("PNG 를 쓰지 못했습니다")?;
+        let pixels = unsafe { grab(canvas, ptr::null_mut(), width, height) }?;
+        write_png(path, width, height, &pixels)?;
+        crate::frontend::screenshot_taken(path);
+        Ok(())
+    }
+
+    /// 소스 하나(장면 포함)를 제 크기대로 찍어 PNG 로 저장한다.
+    pub fn screenshot_source(&mut self, uuid: &str, path: &Path) -> anyhow::Result<()> {
+        let source = Source::by_uuid(uuid).ok_or_else(|| anyhow!("그런 소스가 없습니다."))?;
+        let (width, height) = unsafe { (obs::obs_source_get_width(source.ptr()), obs::obs_source_get_height(source.ptr())) };
+        let pixels = unsafe { grab(ptr::null_mut(), source.ptr(), width, height) }?;
+        write_png(path, width, height, &pixels)?;
+        crate::frontend::screenshot_taken(path);
         Ok(())
     }
 }
 
-/// 방송 화면 한 장을 RGBA 로 읽어 온다. `canvas` 가 null 이면 주 화면.
-unsafe fn grab(canvas: *mut obs::obs_canvas_t, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("폴더를 만들지 못했습니다: {}", dir.display()))?;
+    }
+    let file = File::create(path).with_context(|| format!("파일을 만들지 못했습니다: {}", path.display()))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().context("PNG 를 쓰지 못했습니다")?;
+    writer.write_image_data(pixels).context("PNG 를 쓰지 못했습니다")?;
+    writer.finish().context("PNG 를 쓰지 못했습니다")?;
+    Ok(())
+}
+
+/// 화면 한 장을 RGBA 로 읽어 온다. `source` 가 있으면 그 소스를, 없으면 방송 화면을 찍는다
+/// (`canvas` 가 null 이면 주 화면).
+unsafe fn grab(
+    canvas: *mut obs::obs_canvas_t,
+    source: *mut obs::obs_source_t,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<Vec<u8>> {
     if width == 0 || height == 0 {
         bail!("화면 크기를 알 수 없습니다.");
     }
@@ -257,7 +282,12 @@ unsafe fn grab(canvas: *mut obs::obs_canvas_t, width: u32, height: u32) -> anyho
         let black: crate::raw::V4 = crate::raw::V4([0.0, 0.0, 0.0, 1.0]);
         obs::gs_clear(obs::GS_CLEAR_COLOR, black.as_obs(), 0.0, 0);
         obs::gs_ortho(0.0, width as f32, 0.0, height as f32, -100.0, 100.0);
-        if canvas.is_null() {
+        if !source.is_null() {
+            // 화면에 나가 있지 않은 소스도 그려지게 "보이는 중"으로 잠깐 올린다.
+            obs::obs_source_inc_showing(source);
+            obs::obs_source_video_render(source);
+            obs::obs_source_dec_showing(source);
+        } else if canvas.is_null() {
             obs::obs_render_main_texture_src_color_only();
         } else {
             obs::obs_render_canvas_texture_src_color_only(canvas);

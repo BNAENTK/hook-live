@@ -3,6 +3,7 @@
 // 시크릿과 스트림 키는 화면이나 콘솔에 찍지 않는다. 저장됐는지만 has_secret 으로 보여 준다.
 import { $, debounce, el, invoke, listen } from "./api.js";
 import { app, state } from "./shared.js";
+import { youtubeArgs, youtubeFields } from "./youtube-options.js";
 
 let list = []; // platforms {} 의 결과
 const cards = new Map(); // id → 카드 요소
@@ -256,6 +257,8 @@ function connectedBox(p) {
       })));
   }
   if (f.category) parts.push(categoryPicker(p, d));
+  // 유튜브만: 공개 범위, 아동용 여부, 지연 시간, 예약해 둔 방송 고르기.
+  if (p.id === "youtube" && f.key) parts.push(...youtubeFields(d, () => redraw(p.id)));
 
   if (s?.vertical) {
     const layout = el("select", {
@@ -287,6 +290,7 @@ function connectedBox(p) {
             title: f.title ? (d.title ?? "").trim() : "",
             category: f.category ? d.category?.id ?? null : null,
             layout: s?.vertical && d.layout === "vertical" ? "vertical" : "main",
+            youtube: p.id === "youtube" ? youtubeArgs(d) : null,
           });
           state.targets = done.targets ?? state.targets;
           app.renderTargets();

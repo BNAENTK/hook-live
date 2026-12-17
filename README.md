@@ -2,7 +2,7 @@
 
 OBS 엔진(`libobs`)으로 돌아가는 Windows 용 방송 송출 프로그램이다. 화면은 Rust(Tauri 2)로 새로 만들었다.
 
-아직 초기 판(0.1.0)이다. 실제 방송에 쓰기 전에 충분히 시험해 보기 바란다.
+아직 초기 판(0.2.0)이다. 실제 방송에 쓰기 전에 충분히 시험해 보기 바란다.
 
 ## 할 수 있는 것
 
@@ -23,7 +23,18 @@ OBS 엔진(`libobs`)으로 돌아가는 Windows 용 방송 송출 프로그램�
 - 유튜브·트위치·치지직 계정 연동(제목·카테고리·스트림 키), 채팅 창
 - 장면 템플릿, 글자 꾸밈, GIPHY 스티커, 배경음악, 워터마크
 
-송출은 서버 주소와 스트림 키를 붙여 넣는 방식이다. 스트림 키는 Windows DPAPI 로 암호화해 이 PC 에만 둔다.
+서버 주소와 스트림 키를 직접 넣을 수 있다. 수동으로 저장한 스트림 키는 Windows DPAPI로 암호화한다. Streamlabs 플러그인이 설치된 경우 TikTok은 스트림 키를 입력할 필요가 없다.
+
+## TikTok 로그인 송출
+
+1. **방송 → 송출 대상 → 틱톡**을 누른다. 켜 둔 수동 대상이 없으면 상단 **TikTok 송출 설정**을 눌러도 된다.
+2. HooK Live 안의 **TikTok LIVE** 패널에서 Streamlabs에 로그인하고 TikTok을 연결한다. 계정별 LIVE 권한이 필요하다. 이미 연결돼 있으면 설정이 바로 열린다. 플러그인 홈 화면으로 돌아갔다면 **로그인 · 방송 설정**을 누른다.
+3. 기본 출력 영상과 오디오를 확인한다. TikTok만 선택하고 **Title**에 제목을 쓴다. **Category**에서 카테고리를 검색해 고른 뒤 **Audience Type**을 확인한다. **Everyone**은 전체 공개다. **Confirm & Go Live**를 누르면 실제 방송이 시작된다.
+4. HooK Live에서 **송출 중지**를 누른다. 이 경로는 HooK에 저장된 다른 채널을 함께 송출하지 않는다.
+
+설치 중 **TikTok LIVE · Streamlabs 공식 서버에서 다운로드**를 선택하거나 HooK Live에서 **송출 대상 → 틱톡 → 키 없이 연결 · Streamlabs 설치**를 누른다. 앱에서 설치했다면 완전히 종료한 뒤 다시 연다. 설치 파일에는 메모리 누수를 수정한 [r144-hook1 DLL과 소스](integrations/streamlabs/README.md)가 포함된다. 신규 설치는 Windows PowerShell 5.1로 Streamlabs 공식 서버에서 r144 보조 파일을 받고 OBS 32.1.0 구성과 합쳐 전체 파일의 SHA-256을 검사한다. 자동 업데이트는 이미 설치된 원본 r144가 검증된 경우에만 다운로드 없이 DLL을 갱신한다. 네트워크 오류나 검증 실패 시 기존 파일을 보존한다.
+
+OBS 플러그인과 스크립트의 일반 송출은 저장된 대상을 사용한다. TikTok 설정 패널을 열면 OBS 공용 서비스 변경·시작 콜백은 해당 패널 전용으로 바뀐다. 이때 다른 플러그인에서 동시에 송출을 시작하지 않는다. 패널을 닫으면 일회성 설정은 만료되고 일반 송출 경로가 복원된다.
 
 플랫폼 계정 연동은 각 플랫폼의 공식 API 만 쓴다. 쓰려면 그 플랫폼의 개발자 콘솔에서 앱을 등록해 받은 클라이언트 ID(유튜브·치지직은 시크릿도)를 **연동** 화면에 넣어야 한다. 시크릿과 로그인 토큰도 DPAPI 로 암호화해 이 PC 에만 둔다. 이 기능은 아직 실제 계정으로 충분히 확인하지 못했다. SOOP 은 공식 API 가 없어 채팅 창만 연다.
 
@@ -41,7 +52,7 @@ OBS 엔진(`libobs`)으로 돌아가는 Windows 용 방송 송출 프로그램�
 - **설정 → 녹화 → 다시보기 길이**를 5~120초 사이로 지정한다. **다시보기 켜기**를 누르고 2초가 지난 뒤부터 **클립 저장**이 가능하다. 녹화 폴더에 기본 화면과 소리를 MKV로 저장한다. 기본 길이는 30초이고 메모리 제한은 256MB다. 키프레임과 수집 시간에 따라 길이가 달라진다.
 - **가상 카메라 시작**을 누른 뒤 받는 앱에서 **OBS Virtual Camera**를 선택한다. 현재 기본 출력 영상만 전달한다. 소리는 받는 앱에서 별도로 설정한다. 장치가 없다면 [OBS의 Windows 등록 안내](https://obsproject.com/kb/virtual-camera-troubleshooting)를 따른 뒤 HooK Live를 다시 연다.
 - **설정 → 단축키**에서 클립 저장, 다시보기 켜기·끄기, 가상 카메라 시작·중지를 지정할 수 있다. 송출을 중지해도 녹화, 다시보기, 가상 카메라는 각자 계속 작동한다.
-- **송출 대상 → ＋ → 틱톡**에서 LIVE 센터를 기본 브라우저로 열 수 있다. 세로 화면이 켜져 있으면 세로를 먼저 선택한다. 로그인만으로 HooK Live에 방송 권한이 부여되지는 않는다. [공식 연결 절차](https://livecenter.tiktok.com/activity/obs_onboarding)에 따라 서버 주소와 키를 가져온다.
+- 수동으로 연결할 때는 **송출 대상 → 틱톡**에서 **키로 연결**을 선택한다. 플러그인이 없으면 수동 연결창이 바로 열린다. [LIVE 센터](https://livecenter.tiktok.com/activity/obs_onboarding)에서 받은 서버 주소와 키를 입력한다.
 - [선택 사항인 TikTok 로그인 확인](research/tiktok-electron-check.md)은 별도 Electron 런타임과 HooK용 Login Kit 설정을 준비한 빌드에서만 표시된다. 계정 확인만 수행하며 자동으로 방송을 시작하지 않는다.
 
 ## 구성
@@ -80,7 +91,7 @@ OBS 파일을 준비한 뒤 `cargo run --locked -p studio-engine --bin smoke -- 
 
 ### 설치 파일
 
-[NSIS 3](https://nsis.sourceforge.io) 이 필요하다.
+[NSIS 3](https://nsis.sourceforge.io)이 필요하다. 패키징 전에 [HooK-Live-Streamlabs-r144-hook1.zip](https://github.com/BNAENTK/hook-live/releases/download/v0.2.0/HooK-Live-Streamlabs-r144-hook1.zip)을 받아 압축을 풀지 않고 아래 명령의 ReleaseDir에 넣는다. 패키징 과정에서 SHA-256을 확인한다.
 
 ```powershell
 cargo build --release -p studio-app

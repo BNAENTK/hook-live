@@ -14,6 +14,11 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 /// 남겨 두는 기록 파일 수. 프로그램을 켤 때마다 하나씩 생긴다.
 const KEEP: usize = 10;
 
+/// libobs-wrapper 10.0.2 가 `obs_startup` 과 플러그인 불러오기 사이에 남기는 줄의 앞머리.
+/// 판이 바뀌어 이 줄이 없어지면 웹 페이지 소스의 하드웨어 가속 값이 넘어가지 않는다
+/// (`startup::browser_hw_accel_told` 로 알 수 있다).
+const MODULES_NEXT: &str = "[libobs-wrapper]: Adding module paths";
+
 #[derive(Debug)]
 pub(crate) struct FileLog {
     file: Option<LineWriter<File>>,
@@ -27,7 +32,11 @@ impl FileLog {
         let file = fs::create_dir_all(dir)
             .and_then(|()| {
                 prune(dir);
-                File::create(dir.join(format!("hook-live-{}.log", stamp(true))))
+                let path = dir.join(format!("hook-live-{}.log", stamp(true)));
+                let file = File::create(&path)?;
+                // 기록 보기 창이 "지금 기록"을 찾을 수 있게 적어 둔다.
+                crate::startup::set_current_log(path);
+                Ok(file)
             })
             .map(LineWriter::new)
             .ok();
@@ -40,6 +49,11 @@ impl FileLog {
 
 impl ObsLogger for FileLog {
     fn log(&mut self, level: ObsLogLevel, msg: String) {
+        // libobs 가 켜진 뒤 딸린 플러그인을 불러오기 직전에 libobs-wrapper 가 남기는 줄이다. 그 사이에
+        // 끼어들 자리가 여기뿐이라, 플러그인이 읽을 값을 이때 넘긴다(`startup::before_modules` 설명 참고).
+        if msg.starts_with(MODULES_NEXT) {
+            crate::startup::before_modules();
+        }
         let msg = redact_stream_urls(msg);
         if self.console {
             println!("[{level:?}] {msg}");
@@ -51,12 +65,23 @@ impl ObsLogger for FileLog {
 }
 
 fn redact_stream_urls(mut msg: String) -> String {
+    // Streamlabs r144가 로그인 중 여러 줄짜리 HTTP 요청을 통째로 남길 수 있다.
+    // 헤더 다음 줄에 이어지는 값도 남기지 않도록 메시지 단위로 버린다.
+    let mut lower = msg.to_ascii_lowercase();
+    if ["cookie:", "authorization:", "bearer ", "access_token", "refresh_token", "id_token",
+        "client_secret", "oauth_token", "redirect_uri=", "code_verifier=", "stream_key", "streamkey="]
+        .iter().any(|s| lower.contains(s))
+        || msg.split_ascii_whitespace().any(|s| s.len() >= 256)
+    {
+        return "[인증 관련 기록 생략]".into();
+    }
     let mut start = 0;
-    while let Some(offset) = msg[start..].find("rtmp") {
+    while let Some(offset) = lower[start..].find("rtmp") {
         let i = start + offset;
-        if msg[i..].starts_with("rtmp://") || msg[i..].starts_with("rtmps://") {
+        if lower[i..].starts_with("rtmp://") || lower[i..].starts_with("rtmps://") {
             let end = msg[i..].find(char::is_whitespace).map_or(msg.len(), |n| i + n);
             msg.replace_range(i..end, "[RTMP]");
+            lower.replace_range(i..end, "[RTMP]");
             start = i + "[RTMP]".len();
         } else {
             start = i + 4;
@@ -66,8 +91,16 @@ fn redact_stream_urls(mut msg: String) -> String {
 }
 
 #[test]
+fn drops_request_headers_and_long_opaque_values() {
+    for msg in ["GET / HTTP/1.1\r\ncOoKie: synthetic\r\nmore".to_owned(),
+                "Authorization: Bearer synthetic".to_owned(), "x".repeat(300)] {
+        assert_eq!(redact_stream_urls(msg), "[인증 관련 기록 생략]");
+    }
+}
+
+#[test]
 fn hides_ingest_addresses() {
-    let line = "rtmp stream 연결 rtmps://example.test/live?abc=123 및 rtmp://example.test/path";
+    let line = "rtmp stream 연결 rtmps://example.test/live?abc=123 및 RTMP://example.test/path";
     assert_eq!(redact_stream_urls(line.into()), "rtmp stream 연결 [RTMP] 및 [RTMP]");
 }
 
@@ -94,7 +127,7 @@ fn prune(dir: &Path) {
 }
 
 /// 지금 시각. 파일 이름용이면 날짜까지, 아니면 시:분:초.밀리초.
-fn stamp(for_name: bool) -> String {
+pub(crate) fn stamp(for_name: bool) -> String {
     let mut t = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) };
     if for_name {

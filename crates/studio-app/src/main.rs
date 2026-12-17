@@ -2,13 +2,23 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
+mod cli;
+mod compat;
+mod context_menu;
+mod editing_more;
 mod extra;
+mod general_more;
 mod hotkeys;
 mod http;
 mod library;
+mod mixer_more;
+mod output_more;
 mod platforms;
 mod settings;
+mod streamlabs_panel;
 mod tiktok;
+mod update;
 mod watch;
 mod win;
 
@@ -109,8 +119,24 @@ pub(crate) fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+/// 엔진 잠금을 잡는다. 다른 스레드가 쥐고 있어 기다려야 하면, 기다리는 동안 이 스레드의 창으로 "보내고 답을
+/// 기다리는" 메시지를 받아 준다. 플러그인의 독이 본 창 안에 붙어 있을 때, 잠금을 쥔 스레드가 플러그인 화면의
+/// 답을 기다리고 그 화면은 본 창의 답을 기다리는 일이 있어서다. 받아 주지 않으면 셋이 서로 기다리다 굳는다.
+fn lock_engine(state: &AppState) -> Reply<std::sync::MutexGuard<'_, Option<Engine>>> {
+    loop {
+        match state.engine.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err("엔진 잠금이 깨졌습니다.".to_string()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                studio_engine::serve_sent_messages();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 pub(crate) fn with_engine<T>(state: &AppState, f: impl FnOnce(&mut Engine) -> anyhow::Result<T>) -> Reply<T> {
-    let mut guard = state.engine.lock().map_err(|_| "엔진 잠금이 깨졌습니다.".to_string())?;
+    let mut guard = lock_engine(state)?;
     let engine = guard.as_mut().ok_or("엔진이 꺼져 있습니다.")?;
     f(engine).map_err(text)
 }
@@ -151,6 +177,11 @@ pub(crate) fn change(
 }
 
 pub(crate) fn autosave(engine: &Engine, state: &AppState) {
+    // 플러그인이 "여러 가지를 고치는 중이니 저장을 미뤄라"고 했으면 건너뛴다. 다 고치면 플러그인이 저장을
+    // 시킨다. 프로그램을 끝낼 때는 미루지 않는다.
+    if studio_engine::frontend::saves_deferred() && !state.closing.load(Ordering::SeqCst) {
+        return;
+    }
     let Ok(path) = state.scenes.lock().map(|p| p.clone()) else {
         return;
     };
@@ -448,7 +479,7 @@ fn filter_kinds(state: State<AppState>, uuid: String) -> Reply<Vec<KindDto>> {
 #[tauri::command]
 fn filter_add(state: State<AppState>, uuid: String, kind: String) -> Reply<String> {
     with_engine(&state, |e| {
-        let id = e.add_filter(&uuid, &kind)?;
+        let id = marked(e, "필터 추가", "filter-add", |e| e.add_filter(&uuid, &kind))?;
         autosave(e, &state);
         Ok(id)
     })
@@ -456,17 +487,19 @@ fn filter_add(state: State<AppState>, uuid: String, kind: String) -> Reply<Strin
 
 #[tauri::command]
 fn filter_remove(state: State<AppState>, uuid: String, filter: String) -> Reply<Snapshot> {
-    edit(&state, |e| e.remove_filter(&uuid, &filter))
+    change(&state, "필터 지우기", "filter-remove", |e| e.remove_filter(&uuid, &filter))
 }
 
 #[tauri::command]
 fn filter_move(state: State<AppState>, uuid: String, filter: String, up: bool) -> Reply<Snapshot> {
-    edit(&state, |e| e.move_filter(&uuid, &filter, up))
+    change(&state, "필터 순서", &format!("filter-move:{filter}"), |e| e.move_filter(&uuid, &filter, up))
 }
 
 #[tauri::command]
 fn filter_enable(state: State<AppState>, uuid: String, filter: String, on: bool) -> Reply<Snapshot> {
-    edit(&state, |e| e.set_filter_enabled(&uuid, &filter, on))
+    change(&state, "필터 켜고 끄기", &format!("filter-enable:{filter}"), |e| {
+        e.set_filter_enabled(&uuid, &filter, on)
+    })
 }
 
 #[tauri::command]
@@ -482,7 +515,7 @@ fn filter_update(
     patch: Value,
 ) -> Reply<PropsDto> {
     with_engine(&state, |e| {
-        let props = e.update_filter(&uuid, &filter, &patch)?;
+        let props = marked(e, "필터 설정", &format!("fprops:{filter}"), |e| e.update_filter(&uuid, &filter, &patch))?;
         autosave(e, &state);
         Ok(props)
     })
@@ -537,8 +570,17 @@ pub(crate) struct TargetView {
     name: String,
     server: String,
     has_key: bool,
+    /// 키가 있어야 보낼 수 있는 방식인지(RTMP). SRT·RIST·WHIP 은 키 없이도 보낸다.
+    needs_key: bool,
     layout: Layout,
     enabled: bool,
+    platform: String,
+}
+
+/// RTMP 는 스트림 키가 있어야 한다. SRT 의 stream id, RIST 의 암호문, WHIP 의 토큰은 받는 쪽에 따라 비워도 된다.
+fn needs_key(server: &str) -> bool {
+    use studio_engine::Protocol;
+    matches!(Protocol::parse(server), Some(Protocol::Rtmp | Protocol::Rtmps) | None)
 }
 
 pub(crate) fn target_views(settings: &Settings) -> Vec<TargetView> {
@@ -550,8 +592,10 @@ pub(crate) fn target_views(settings: &Settings) -> Vec<TargetView> {
             name: t.name.clone(),
             server: t.server.clone(),
             has_key: !t.key.is_empty(),
+            needs_key: needs_key(&t.server),
             layout: t.layout,
             enabled: t.enabled,
+            platform: t.platform.clone(),
         })
         .collect()
 }
@@ -572,15 +616,17 @@ fn target_save(
     key: Option<String>,
     layout: Layout,
     enabled: bool,
+    platform: Option<String>,
 ) -> Reply<Vec<TargetView>> {
+    let platform = platform.unwrap_or_default();
     with_settings(&state, |s| {
         let name = name.trim();
         let server = server.trim();
         if name.is_empty() {
             bail!("이름을 넣어 주세요.");
         }
-        if !(server.starts_with("rtmp://") || server.starts_with("rtmps://")) {
-            bail!("서버 주소는 rtmp:// 또는 rtmps:// 로 시작해야 합니다.");
+        if studio_engine::Protocol::parse(server).is_none() {
+            bail!("서버 주소는 {} 가운데 하나로 시작해야 합니다.", studio_engine::ADDRESS_HELP);
         }
         let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
         let sealed = match &key {
@@ -604,6 +650,7 @@ fn target_save(
                 key: sealed.unwrap_or_default(),
                 layout,
                 enabled,
+                platform,
             }),
         }
         Ok(target_views(s))
@@ -631,7 +678,7 @@ fn target_remove(state: State<AppState>, id: String) -> Reply<Vec<TargetView>> {
 // ── 송출과 녹화 ───────────────────────────────────────────────────────
 
 #[derive(Serialize)]
-struct TargetResult {
+pub(crate) struct TargetResult {
     id: String,
     name: String,
     error: Option<String>,
@@ -645,24 +692,63 @@ struct StreamStarted {
 
 #[tauri::command]
 fn stream_start(state: State<AppState>) -> Reply<StreamStarted> {
+    let results = start_stream(&state)?;
+    let snap = with_engine(&state, |e| Ok(e.snapshot()))?;
+    Ok(StreamStarted { results, snap })
+}
+
+/// 켜 둔 송출 대상으로 송출을 시작한다. 화면 단추와 플러그인·스크립트가 같이 쓴다.
+pub(crate) fn start_stream(state: &AppState) -> Reply<Vec<TargetResult>> {
+    start_stream_to(state, None)
+}
+
+fn stream_specs(saved: &[Target], session: Option<TargetSpec>) -> Reply<Vec<TargetSpec>> {
+    // 플러그인 송출 때는 다른 채널의 키를 풀지도 않는다.
+    if let Some(spec) = session { return Ok(vec![spec]); }
+    saved.iter().filter(|t| t.enabled).map(|t| {
+        let key = if !t.key.is_empty() {
+            win::unprotect(&t.key).ok_or_else(|| {
+                format!("'{}' 의 스트림 키를 읽지 못했습니다. 키를 다시 넣어 주세요.", t.name)
+            })?
+        } else if needs_key(&t.server) {
+            return Err(format!("'{}' 에 스트림 키가 없습니다. 송출 대상을 눌러 키를 넣어 주세요.", t.name));
+        } else {
+            String::new()
+        };
+        Ok(TargetSpec {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            server: t.server.clone(),
+            key,
+            layout: t.layout,
+        })
+    }).collect()
+}
+
+#[test]
+fn streamlabs_never_opens_another_saved_target() {
+    let saved = [Target {
+        id: "manual".into(), name: "Manual".into(), server: "rtmp://example.test/live".into(),
+        key: String::new(), layout: Layout::Main, enabled: true, platform: String::new(),
+    }];
+    assert!(stream_specs(&saved, None).is_err());
+    let single = TargetSpec {
+        id: "streamlabs-session".into(), name: "Streamlabs".into(), server: "rtmps://example.test/live".into(),
+        key: "synthetic".into(), layout: Layout::Main,
+    };
+    let specs = stream_specs(&saved, Some(single)).unwrap();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].id, "streamlabs-session");
+    assert!(saved[0].key.is_empty());
+}
+
+fn start_stream_to(state: &AppState, session: Option<TargetSpec>) -> Reply<Vec<TargetResult>> {
+    if std::env::var_os("HOOK_LIVE_STREAMLABS_PREFLIGHT").is_some() {
+        return Err("Streamlabs 연결 시험 중에는 실제 송출을 시작하지 않습니다.".into());
+    }
     let (specs, encode, vertical_kbps, delay) = {
         let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
-        let mut specs = Vec::new();
-        for t in guard.targets.iter().filter(|t| t.enabled) {
-            if t.key.is_empty() {
-                return Err(format!("'{}' 에 스트림 키가 없습니다. 송출 대상을 눌러 키를 넣어 주세요.", t.name));
-            }
-            let key = win::unprotect(&t.key).ok_or_else(|| {
-                format!("'{}' 의 스트림 키를 읽지 못했습니다. 키를 다시 넣어 주세요.", t.name)
-            })?;
-            specs.push(TargetSpec {
-                id: t.id.clone(),
-                name: t.name.clone(),
-                server: t.server.clone(),
-                key,
-                layout: t.layout,
-            });
-        }
+        let specs = stream_specs(&guard.targets, session)?;
         let encode = guard.prefs.stream_encode();
         (
             specs,
@@ -671,21 +757,20 @@ fn stream_start(state: State<AppState>) -> Reply<StreamStarted> {
             guard.prefs.stream_delay,
         )
     };
-    with_engine(&state, |engine| {
+    // 인코더별 설정, 네트워크 옵션, 대상의 사용자 이름·암호를 엔진에 먼저 넣어 둔다.
+    output_more::arm(state)?;
+    with_engine(state, |engine| {
         let names: HashMap<String, String> =
             specs.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
         let report = engine.start_dual_stream(&specs, encode, vertical_kbps, delay)?;
-        Ok(StreamStarted {
-            results: report
-                .into_iter()
-                .map(|(id, error)| TargetResult {
-                    name: names.get(&id).cloned().unwrap_or_default(),
-                    id,
-                    error,
-                })
-                .collect(),
-            snap: engine.snapshot(),
-        })
+        Ok(report
+            .into_iter()
+            .map(|(id, error)| TargetResult {
+                name: names.get(&id).cloned().unwrap_or_default(),
+                id,
+                error,
+            })
+            .collect())
     })
 }
 
@@ -699,32 +784,43 @@ fn stream_stop(state: State<AppState>) -> Reply<Snapshot> {
 
 #[tauri::command]
 fn record_start(state: State<AppState>, layout: Option<Layout>, both: Option<bool>) -> Reply<Snapshot> {
-    let prefs = prefs_of(&state)?;
+    start_record(&state, layout, both.unwrap_or(false))?;
+    with_engine(&state, |e| Ok(e.snapshot()))
+}
+
+pub(crate) fn start_record(state: &AppState, layout: Option<Layout>, both: bool) -> Reply<()> {
+    let prefs = prefs_of(state)?;
     let (dir, format, encode) = (PathBuf::from(&prefs.record_dir), prefs.record_format.clone(), prefs.record_encode());
     let options = RecordOptions {
         split_minutes: prefs.record_split_min,
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("녹화 폴더를 만들지 못했습니다: {e}"))?;
-    let name = chrono::Local::now().format("%Y-%m-%d %H-%M-%S%.3f").to_string();
     let layout = layout.unwrap_or(Layout::Main);
-    let suffix = if layout == Layout::Vertical { " vertical" } else { "" };
-    let path = dir.join(format!("{name}{suffix}.{format}"));
-    with_engine(&state, |e| {
-        if path.exists() { bail!("같은 이름의 녹화 파일이 있습니다. 다시 시도하세요."); }
-        if both.unwrap_or(false) {
-            let vertical = dir.join(format!("{name} vertical.{format}"));
+    // 파일 이름 형식·형식별 확장자·덮어쓰기는 `output_more` 가 정한다. 형식을 정하지 않았으면 예전 이름 그대로다.
+    let (path, vertical) = output_more::record_paths(&prefs, layout == Layout::Vertical);
+    output_more::arm(state)?;
+    with_engine(state, |e| {
+        if both {
             e.record_pair(&path, &vertical, &format, encode, options)?;
         } else {
             e.record_layout(&path, &format, encode, layout, options)?;
         }
-        Ok(e.snapshot())
+        Ok(())
     })
 }
 
 #[tauri::command]
 fn replay_toggle(state: State<AppState>, enabled: bool) -> Reply<Snapshot> {
-    let prefs = prefs_of(&state)?;
-    with_engine(&state, |e| {
+    set_replay(&state, enabled)?;
+    with_engine(&state, |e| Ok(e.snapshot()))
+}
+
+pub(crate) fn set_replay(state: &AppState, enabled: bool) -> Reply<()> {
+    let prefs = prefs_of(state)?;
+    if enabled {
+        output_more::arm(state)?;
+    }
+    with_engine(state, |e| {
         if enabled {
             let dir = Path::new(&prefs.record_dir);
             std::fs::create_dir_all(dir)?;
@@ -732,7 +828,7 @@ fn replay_toggle(state: State<AppState>, enabled: bool) -> Reply<Snapshot> {
         } else {
             e.stop_replay()?;
         }
-        Ok(e.snapshot())
+        Ok(())
     })
 }
 
@@ -759,8 +855,18 @@ struct RecordStopped {
 
 #[tauri::command]
 fn record_stop(app: AppHandle, state: State<AppState>) -> Reply<RecordStopped> {
-    let remux = prefs_of(&state)?.record_remux;
-    let (path, snap) = with_engine(&state, |e| Ok((e.stop_recording()?, e.snapshot())))?;
+    let path = stop_record(&app, &state)?;
+    let snap = with_engine(&state, |e| Ok(e.snapshot()))?;
+    Ok(RecordStopped {
+        path: path.display().to_string(),
+        snap,
+    })
+}
+
+pub(crate) fn stop_record(app: &AppHandle, state: &AppState) -> Reply<PathBuf> {
+    let remux = prefs_of(state)?.record_remux;
+    let path = with_engine(state, |e| e.stop_recording())?;
+    let app = app.clone();
     // mkv 로 녹화했으면 뒤에서 mp4 로 옮겨 담는다. 끝나면 화면에 알린다.
     if remux && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mkv")) {
         let from = path.clone();
@@ -775,10 +881,7 @@ fn record_stop(app: AppHandle, state: State<AppState>) -> Reply<RecordStopped> {
             let _ = app.emit("remux-done", payload);
         });
     }
-    Ok(RecordStopped {
-        path: path.display().to_string(),
-        snap,
-    })
+    Ok(path)
 }
 
 // ── 설정 ──────────────────────────────────────────────────────────────
@@ -806,9 +909,11 @@ pub(crate) fn install_prefs(
 ) -> Reply<PrefsSaved> {
     let state = app.state::<AppState>();
     let snap = with_engine(&state, |e| {
-        e.set_video(prefs.video)?;
+        // 출력(축소) 크기, 분수 fps, 색 형식까지 같이 먹인다. 달라진 것이 없으면 엔진이 건드리지 않는다.
+        e.set_video_full(prefs.video, &prefs.output.video)?;
         e.set_vertical(prefs.vertical)?;
         e.set_stats_dir(Path::new(&prefs.record_dir));
+        e.set_output_more(prefs.output_more());
         also(e);
         autosave(e, &state);
         Ok(e.snapshot())
@@ -819,6 +924,7 @@ pub(crate) fn install_prefs(
         Ok(())
     })?;
     follow_prefs(app, &prefs);
+    output_more::follow(&prefs);
     Ok(PrefsSaved {
         prefs: prefs.masked(),
         failed_hotkeys,
@@ -831,8 +937,11 @@ fn follow_prefs(app: &AppHandle, prefs: &Prefs) {
     let state = app.state::<AppState>();
     state.ptt_key.store(watch::pack(&prefs.ptt_key), Ordering::Relaxed);
     state.tray_minimize.store(prefs.tray_minimize, Ordering::Relaxed);
+    // 최소화하면 알림 영역으로 숨기는 설정을 켰으면, 꺼낼 길이 있어야 하므로 아이콘을 늘 보인다.
+    let visible = prefs.tray_icon || prefs.tray_minimize;
+    studio_engine::frontend::tray_show(visible);
     if let Some(tray) = app.tray_by_id(TRAY) {
-        let _ = tray.set_visible(prefs.tray_minimize);
+        let _ = tray.set_visible(visible);
     }
 }
 
@@ -848,6 +957,7 @@ fn prefs_save(app: AppHandle, state: State<AppState>, prefs: Prefs) -> Reply<Pre
     prefs.bgm_files = old.bgm_files;
     prefs.bgm_volume = old.bgm_volume;
     prefs.bgm_shuffle = old.bgm_shuffle;
+    prefs.studio = old.studio;
     prefs.giphy_key = match prefs.giphy_key.trim() {
         "" => String::new(),
         KEY_MASK => old.giphy_key,
@@ -857,12 +967,7 @@ fn prefs_save(app: AppHandle, state: State<AppState>, prefs: Prefs) -> Reply<Pre
 }
 
 pub(crate) fn bind_hotkeys(state: &AppState, prefs: &Prefs) -> Vec<String> {
-    let binds: Vec<(String, String)> = prefs
-        .hotkeys
-        .iter()
-        .filter(|(_, combo)| !combo.is_empty())
-        .map(|(action, combo)| (action.clone(), combo.clone()))
-        .collect();
+    let binds = hotkeys::binds_of(&prefs.hotkeys);
     match state.hotkeys.lock() {
         Ok(guard) => guard.as_ref().map(|h| h.bind(binds)).unwrap_or_default(),
         Err(_) => Vec::new(),
@@ -937,10 +1042,10 @@ fn yukke_running() -> bool {
 
 /// 영상 크기 말고 설정에서 엔진으로 넘어가는 것들: 전환, 워터마크, 배경음악.
 pub(crate) fn apply_extras(engine: &mut Engine, prefs: &Prefs) {
-    engine.restore_transition_settings(&prefs.transition_settings);
-    if let Err(e) = engine.set_transition(&prefs.transition_kind, prefs.transition_ms) {
-        log::warn!("전환 효과를 되살리지 못했다: {e:#}");
-    }
+    // 전환 목록은 이제 장면 묶음 파일에 있다. 설정 파일의 값은 전환 목록이 아직 없는 묶음
+    // (예전 판이 저장한 파일)에만 쓴다.
+    engine.adopt_legacy_transition(&prefs.transition_kind, prefs.transition_ms, &prefs.transition_settings);
+    mixer_more::apply(engine, &prefs.studio);
     engine.set_stats_dir(Path::new(&prefs.record_dir));
     let mark = prefs.watermark.clone().filter(|w| !w.path.is_empty());
     if let Err(e) = engine.set_watermark(mark) {
@@ -952,7 +1057,12 @@ pub(crate) fn apply_extras(engine: &mut Engine, prefs: &Prefs) {
 
 fn start_engine(settings: &Settings, dirs: &Dirs, scenes: &Path) -> anyhow::Result<Engine> {
     let prefs = &settings.prefs;
-    let mut engine = Engine::start(prefs.video, &dirs.home)?;
+    // "다 불러왔다"는 알림은 스크립트까지 되살린 뒤에 나가게 한다(OBS 와 같은 차례).
+    studio_engine::frontend::hold_loading();
+    // 렌더러, 샘플레이트, 채널, 색 형식처럼 켤 때만 정할 수 있는 것은 `output_more` 가 설정에서 읽어 넘긴다.
+    let mut engine = output_more::start_engine(prefs, dirs)?;
+    // 플러그인이 더하는 소스 종류가 있어야 장면 묶음의 그 소스가 살아난다. 그래서 먼저 불러온다.
+    compat::load_plugins(&mut engine, settings, &dirs.home);
     if prefs.vertical {
         if let Err(e) = engine.set_vertical(true) {
             log::warn!("세로 화면을 켜지 못했다: {e:#}");
@@ -975,6 +1085,8 @@ fn start_engine(settings: &Settings, dirs: &Dirs, scenes: &Path) -> anyhow::Resu
         }
     }
     apply_extras(&mut engine, prefs);
+    compat::restore_scripts(&mut engine, settings);
+    studio_engine::frontend::finish_loading();
     engine.clear_history();
     Ok(engine)
 }
@@ -995,11 +1107,24 @@ fn init_log(home: &Path) {
 }
 
 /// 알림 영역에서 창을 다시 꺼낸다.
-fn show_main(app: &AppHandle) {
+pub(crate) fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    }
+}
+
+/// 알림 영역 아이콘을 만든다. OBS 처럼 Qt 의 아이콘을 쓴다(플러그인이 그 아이콘으로 알림을 띄운다).
+/// Qt 가 없을 때만 이 프로그램이 직접 만든 아이콘을 쓴다. 둘을 함께 띄우지는 않는다.
+fn install_tray(app: &AppHandle, visible: bool) {
+    let by_qt = app
+        .default_window_icon()
+        .is_some_and(|icon| studio_engine::frontend::install_tray(icon.rgba(), icon.width(), icon.height()));
+    if by_qt {
+        studio_engine::frontend::tray_show(visible);
+    } else if let Err(e) = build_tray(app, visible) {
+        log::warn!("알림 영역 아이콘을 만들지 못했다: {e}");
     }
 }
 
@@ -1045,6 +1170,7 @@ fn main() {
             return;
         }
     };
+    compat::prepare_streamlabs(&dirs.home);
     init_log(&dirs.home);
     let mut settings = Settings::load(&dirs.settings);
     if library::valid_name(&settings.collection).is_err() {
@@ -1053,6 +1179,9 @@ fn main() {
     if library::valid_name(&settings.profile).is_err() {
         settings.profile = DEFAULT_NAME.into();
     }
+    // 실행 인자, 안전 모드, 지난번 비정상 종료 확인. 엔진을 켜기 전에 끝나야 한다.
+    cli::set(cli::parse(std::env::args().skip(1)));
+    general_more::prepare(&dirs, &mut settings, cli::get());
     let scenes = dirs.collection(&settings.collection);
 
     let result = tauri::Builder::default()
@@ -1069,7 +1198,11 @@ fn main() {
             foreground: AtomicBool::new(false),
         })
         .setup(|app| {
+            app.on_menu_event(context_menu::on_event);
             let state: State<AppState> = app.state();
+            if let Some(main) = app.get_webview_window("main") {
+                streamlabs_panel::install(owner(&main), &state.dirs.home);
+            }
             let engine = {
                 let settings = state.settings.lock().expect("설정 잠금");
                 let scenes = state.scenes.lock().expect("장면 묶음 잠금").clone();
@@ -1081,6 +1214,7 @@ fn main() {
                     win::alert(&format!(
                         "방송 엔진을 시작하지 못했습니다.\n프로그램 폴더의 OBS 파일이 빠졌는지 확인해 주세요.\n\n{e:#}"
                     ));
+                    general_more::startup_failed();
                     return Err(e.into());
                 }
             };
@@ -1091,15 +1225,25 @@ fn main() {
             }));
             let _ = state.levels.set(engine.levels());
             *state.engine.lock().expect("엔진 잠금") = Some(engine);
+            // 지난번에 떠 있던 프로젝터를 되살린다(설정에서 켰을 때만).
+            mixer_more::restore_projectors(&state);
 
             let hotkeys = Hotkeys::spawn(app.handle().clone());
             *state.hotkeys.lock().expect("단축키 잠금") = Some(hotkeys);
             let prefs = state.settings.lock().expect("설정 잠금").prefs.clone();
             bind_hotkeys(&state, &prefs);
-            if let Err(e) = build_tray(app.handle(), prefs.tray_minimize) {
-                log::warn!("알림 영역 아이콘을 만들지 못했다: {e}");
+            if let Some(window) = app.get_webview_window("main") {
+                studio_engine::frontend::set_window(owner(&window));
             }
+            install_tray(app.handle(), prefs.tray_icon || prefs.tray_minimize);
+            compat::init_docks(app.handle(), &state);
+            // 적어 둔 브라우저 독을 띄운다. 브라우저가 켜질 때까지 기다리므로 다른 스레드에서 한다.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || compat::restore_browser_docks(&handle.state::<AppState>()));
             watch::spawn(app.handle().clone());
+            compat::spawn(app.handle().clone());
+            update::tidy(&state.dirs.home);
+            general_more::after_start(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1113,6 +1257,7 @@ fn main() {
                     // 최소화하면 작업 표시줄에서 빼고 알림 영역 아이콘만 남긴다.
                     if state.tray_minimize.load(Ordering::Relaxed) && window.is_minimized().unwrap_or(false) {
                         let _ = window.hide();
+                        studio_engine::frontend::tray_refresh();
                     }
                 }
                 // 닫기를 누르면 창은 바로 감추고, 엔진은 다른 스레드에서 내린 뒤에 프로그램을 끝낸다.
@@ -1123,19 +1268,27 @@ fn main() {
                         api.prevent_close();
                         return;
                     }
-                    let active = with_engine(&state, |e| Ok(e.any_output())).unwrap_or(false);
+                    let active = general_more::warn_on_exit(&state)
+                        && with_engine(&state, |e| Ok(e.any_output())).unwrap_or(false);
                     if active && !win::confirm_exit(window.hwnd().map_or(std::ptr::null_mut(), |h| h.0 as *mut c_void)) {
                         api.prevent_close();
                         state.closing.store(false, Ordering::SeqCst);
                         return;
                     }
+                    streamlabs_panel::shutdown();
+                    // 플러그인 독의 배치를 적어 둔다. 다음에 켤 때 그대로 되살린다.
+                    compat::keep_docks(&state);
+                    // 떠 있는 프로젝터도 적어 둔다.
+                    mixer_more::keep_projectors(&state);
                     // 저장을 미뤄 둔 값(배경음악 음량)을 적는다.
                     if let Ok(guard) = state.settings.lock() {
                         if let Err(e) = guard.save(&state.dirs.settings) {
                             log::warn!("설정을 저장하지 못했다: {e:#}");
                         }
                     }
-                    let engine = state.engine.lock().ok().and_then(|mut g| g.take());
+                    // 잠금을 기다리는 동안에도 다른 스레드가 이 창에 보낸 메시지를 받아 준다(`lock_engine`).
+                    // 그냥 잠그면 화면 스레드가 이 창의 응답을 기다릴 때 서로 물린다.
+                    let engine = lock_engine(&state).ok().and_then(|mut g| g.take());
                     if let Some(engine) = engine {
                         api.prevent_close();
                         autosave(&engine, &state);
@@ -1143,8 +1296,14 @@ fn main() {
                         let app = window.app_handle().clone();
                         std::thread::spawn(move || {
                             drop(engine);
+                            // 받아 둔 새 판이 있으면 엔진이 다 내려간 지금 설치 파일을 돌린다.
+                            update::on_exit();
+                            // 제대로 끝났다고 적고, "다시 시작"을 눌렀으면 새로 켠다.
+                            general_more::on_exit();
                             app.exit(0);
                         });
+                    } else {
+                        general_more::on_exit();
                     }
                 }
                 _ => {}
@@ -1208,7 +1367,12 @@ fn main() {
             replay_save,
             camera_toggle,
             tiktok_center,
+            compat::streamlabs_available,
+            compat::streamlabs_install,
+            compat::streamlabs_open,
+            streamlabs_panel::streamlabs_panel,
             tiktok::tiktok_login,
+            tiktok::tiktok_session,
             tiktok::tiktok_login_available,
             prefs_get,
             prefs_save,
@@ -1226,6 +1390,8 @@ fn main() {
             extra::item_paste,
             extra::item_duplicate,
             extra::scene_duplicate,
+            extra::scene_multiview,
+            extra::scene_multiview_set,
             extra::scene_move,
             extra::scene_source_add,
             extra::item_group,
@@ -1242,19 +1408,63 @@ fn main() {
             extra::screenshot,
             extra::monitors,
             extra::projector_open,
+            extra::source_view,
+            extra::source_caps,
+            extra::resize_to_source,
             extra::projector_close,
             extra::encoders,
             extra::remux,
+            output_more::output_options,
+            output_more::ffmpeg_formats,
+            output_more::ffmpeg_encoders,
+            output_more::encoder_form,
+            output_more::file_name_preview,
+            output_more::record_state,
+            output_more::record_pause,
+            output_more::record_split,
+            output_more::record_chapter,
+            output_more::target_more_get,
+            output_more::target_more_save,
+            output_more::autoconfig_run,
+            output_more::autoconfig_apply,
             extra::audio_balance,
             extra::audio_mono,
             extra::audio_tracks,
             extra::audio_ptt,
             extra::transition_props,
             extra::transition_update,
+            mixer_more::levels_detail,
+            mixer_more::mixer_hide,
+            mixer_more::mixer_show_all,
+            mixer_more::mixer_pin,
+            mixer_more::volume_lock,
+            mixer_more::audio_hold,
+            mixer_more::monitoring_devices,
+            mixer_more::studio_prefs_get,
+            mixer_more::studio_prefs_set,
+            mixer_more::transitions_add,
+            mixer_more::transitions_rename,
+            mixer_more::transitions_remove,
+            mixer_more::transitions_select,
+            mixer_more::transitions_duration,
+            mixer_more::transition_named_props,
+            mixer_more::transition_named_update,
+            mixer_more::transition_named_click,
+            mixer_more::tbar_set,
+            mixer_more::tbar_release,
+            mixer_more::quick_transition_add,
+            mixer_more::quick_transition_remove,
+            mixer_more::quick_transition_duration,
+            mixer_more::quick_transition_run,
+            mixer_more::stats_detail,
+            mixer_more::stats_reset,
             extra::scene_transition_get,
             extra::scene_transition_set,
             extra::foreground_watch,
-            extra::update_check,
+            update::update_state,
+            update::update_check,
+            update::update_download,
+            update::update_install,
             extra::open_url,
             extra::templates,
             extra::template_apply,
@@ -1280,6 +1490,25 @@ fn main() {
             library::profile_switch,
             library::profile_new,
             library::profile_remove,
+            library::profile_create,
+            library::profile_duplicate,
+            library::profile_rename,
+            library::profile_delete,
+            library::profile_export,
+            library::profile_import,
+            hotkeys::hotkeys_pause,
+            actions::hotkey_catalog,
+            actions::record_mode_set,
+            actions::preview_enabled,
+            actions::preview_set,
+            general_more::general_get,
+            general_more::general_save,
+            general_more::launch_state,
+            general_more::restart_app,
+            general_more::logs_list,
+            general_more::log_read,
+            general_more::folder_open,
+            platforms::youtube_broadcasts,
             platforms::platforms,
             platforms::platform_config,
             platforms::platform_login,
@@ -1288,10 +1517,89 @@ fn main() {
             platforms::platform_categories,
             platforms::platform_apply,
             platforms::platform_chat,
-            platforms::platform_viewers
+            platforms::platform_viewers,
+            editing_more::items_select,
+            editing_more::preview_pick_multi,
+            editing_more::preview_band,
+            editing_more::preview_band_end,
+            editing_more::selection_boxes,
+            editing_more::drag_begin,
+            editing_more::drag_move,
+            editing_more::drag_end,
+            editing_more::items_nudge,
+            editing_more::item_resize_snap,
+            editing_more::rotate_begin,
+            editing_more::rotate_to,
+            editing_more::items_remove,
+            editing_more::items_order,
+            editing_more::items_visible,
+            editing_more::items_locked,
+            editing_more::items_arrange,
+            editing_more::items_align,
+            editing_more::items_distribute_some,
+            editing_more::items_copy,
+            editing_more::items_duplicate,
+            editing_more::item_index,
+            editing_more::scene_move_to,
+            editing_more::transform_copy,
+            editing_more::transform_paste,
+            editing_more::group_add,
+            editing_more::group_remove,
+            editing_more::group_collapsed,
+            editing_more::items_color,
+            editing_more::existing_sources,
+            editing_more::existing_add,
+            editing_more::source_deinterlace,
+            editing_more::source_deinterlace_set,
+            editing_more::item_transition_props,
+            editing_more::item_transition_update,
+            editing_more::filter_rename,
+            editing_more::filter_button,
+            editing_more::source_defaults,
+            editing_more::filter_defaults,
+            editing_more::filters_copy,
+            editing_more::filters_paste,
+            editing_more::filter_index,
+            editing_more::scene_uuid,
+            editing_more::missing_files,
+            editing_more::missing_replace,
+            editing_more::missing_search,
+            editing_more::font_list,
+            editing_more::view_set,
+            editing_more::view_info,
+            editing_more::preview_colors,
+            editing_more::preview_hover,
+            editing_more::preview_hover_item,
+            editing_more::edit_prefs_get,
+            editing_more::edit_prefs_set,
+            editing_more::source_screenshot,
+            compat::compat_state,
+            compat::plugins_open,
+            compat::plugin_unblock,
+            compat::plugins_obs,
+            compat::tool_run,
+            compat::dock_set,
+            compat::dock_area,
+            compat::docks_lock,
+            compat::docks_side,
+            compat::docks_reset,
+            compat::theme_set,
+            context_menu::context_menu,
+            compat::browser_docks,
+            compat::browser_dock_add,
+            compat::browser_dock_remove,
+            compat::python_set,
+            compat::script_add,
+            compat::script_remove,
+            compat::script_reload,
+            compat::script_props,
+            compat::script_update,
+            compat::script_button,
+            compat::script_log
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         log::error!("프로그램이 멈췄다: {e}");
+        general_more::startup_failed();
     }
 }

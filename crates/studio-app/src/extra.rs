@@ -18,9 +18,6 @@ use crate::{
     with_engine, with_settings, Added, AppState, Reply,
 };
 
-/// 새 버전을 찾아보는 곳(공개 저장소의 릴리스).
-const RELEASES_API: &str = "https://api.github.com/repos/BNAENTK/hook-live/releases/latest";
-const RELEASES_PAGE: &str = "https://github.com/BNAENTK/hook-live/releases";
 /// 스티커 한 장의 최대 크기.
 const STICKER_LIMIT: usize = 25 * 1024 * 1024;
 
@@ -53,8 +50,19 @@ pub fn item_duplicate(state: State<AppState>, id: i64) -> Reply<Snapshot> {
 }
 
 #[tauri::command]
-pub fn scene_duplicate(state: State<AppState>, idx: usize) -> Reply<Snapshot> {
-    change(&state, "장면 복제", "scene", |e| e.duplicate_scene(idx))
+pub fn scene_duplicate(state: State<AppState>, idx: usize, name: Option<String>) -> Reply<Snapshot> {
+    change(&state, "장면 복제", "scene", |e| e.duplicate_scene(idx, name.as_deref()))
+}
+
+/// 장면이 멀티뷰에 나오는지(OBS 장면 차림표의 "멀티뷰에 표시").
+#[tauri::command]
+pub fn scene_multiview(state: State<AppState>, idx: usize) -> Reply<bool> {
+    with_engine(&state, |e| e.scene_in_multiview(idx))
+}
+
+#[tauri::command]
+pub fn scene_multiview_set(state: State<AppState>, idx: usize, on: bool) -> Reply<Snapshot> {
+    change(&state, "멀티뷰에 표시", "scene-multiview", |e| e.set_scene_in_multiview(idx, on))
 }
 
 #[tauri::command]
@@ -146,11 +154,15 @@ pub fn media_action(state: State<AppState>, uuid: String, action: String, value:
 /// 지금 방송 화면을 녹화 폴더에 PNG 로 남기고 경로를 돌려준다.
 #[tauri::command]
 pub fn screenshot(state: State<AppState>) -> Reply<String> {
-    let dir = PathBuf::from(prefs_of(&state)?.record_dir);
+    take_screenshot(&state)
+}
+
+pub(crate) fn take_screenshot(state: &AppState) -> Reply<String> {
+    let dir = PathBuf::from(prefs_of(state)?.record_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("녹화 폴더를 만들지 못했습니다: {e}"))?;
     let name = chrono::Local::now().format("Screenshot %Y-%m-%d %H-%M-%S%.3f.png").to_string();
     let path = dir.join(name);
-    with_engine(&state, |e| e.screenshot(&path))?;
+    with_engine(state, |e| e.screenshot(&path))?;
     Ok(path.display().to_string())
 }
 
@@ -167,6 +179,60 @@ pub fn projector_open(state: State<AppState>, kind: String, monitor: Option<i32>
         e.open_projector(&kind, monitor.unwrap_or(-1), scene.unwrap_or(0))?;
         Ok(e.snapshot())
     })
+}
+
+/// 소스 하나를 따로 띄운다. `interact` 면 그 창에서 소스를 조작할 수 있다(웹 페이지 소스의 단추 누르기 등).
+#[tauri::command]
+pub fn source_view(state: State<AppState>, uuid: String, monitor: Option<i32>, interact: bool) -> Reply<Snapshot> {
+    with_engine(&state, |e| {
+        e.open_source_view(&uuid, monitor.unwrap_or(-1), interact)?;
+        Ok(e.snapshot())
+    })
+}
+
+#[derive(Serialize)]
+pub struct SourceCaps {
+    /// 화면이 있어 따로 띄울 수 있다.
+    video: bool,
+    /// 마우스·키보드를 받는다.
+    interactive: bool,
+    /// 설정 칸에 고칠 것이 있다. 없으면 OBS 처럼 차림표의 "속성"을 흐리게 둔다.
+    configurable: bool,
+}
+
+#[tauri::command]
+pub fn source_caps(state: State<AppState>, uuid: String) -> Reply<SourceCaps> {
+    with_engine(&state, |e| {
+        let (video, interactive) = e.source_caps(&uuid);
+        Ok(SourceCaps { video, interactive, configurable: e.source_configurable(&uuid) })
+    })
+}
+
+/// 출력 크기를 이 항목의 소스 크기로 바꾼다(OBS 의 "출력 크기를 소스 크기로").
+/// 캔버스와 송출·녹화 크기를 함께 바꾸고, 그 항목을 화면에 맞춘다. 내보내는 중에는 바꾸지 않는다.
+#[tauri::command]
+pub fn resize_to_source(app: AppHandle, state: State<AppState>, id: i64) -> Reply<Snapshot> {
+    let (width, height) = with_engine(&state, |e| {
+        let s = e.snapshot();
+        if s.streaming || s.recording || s.camera_active || s.replay_seconds.is_some() {
+            bail!("송출·녹화·가상 카메라·다시보기 버퍼를 모두 멈춘 뒤에 바꿀 수 있습니다.");
+        }
+        let t = e.item_transform(id)?;
+        Ok((t.source_width, t.source_height))
+    })?;
+    if width < 32 || height < 32 {
+        return Err("소스가 너무 작습니다. 가로·세로 32 화소 이상이어야 합니다.".into());
+    }
+    let mut prefs = prefs_of(&state)?;
+    prefs.video.width = width;
+    prefs.video.height = height;
+    // 송출·녹화 크기도 캔버스와 같게 한다(줄이지 않음).
+    prefs.output.video.out_width = 0;
+    prefs.output.video.out_height = 0;
+    let prefs = prefs.cleaned().map_err(text)?;
+    crate::install_prefs(&app, prefs, |_| {}, |s, prefs| s.prefs = prefs.clone())?;
+    let _ = tauri::Emitter::emit(&app, "prefs-changed", ());
+    change(&state, "출력 크기를 소스 크기로", "arrange", |e| e.arrange_item(id, "fit").map(|_| ()))
 }
 
 #[tauri::command]
@@ -259,55 +325,6 @@ pub fn foreground_watch(app: AppHandle, state: State<AppState>, on: bool) {
     if on {
         watch::emit_foreground(&app);
     }
-}
-
-#[derive(Serialize)]
-pub struct Update {
-    current: String,
-    latest: String,
-    newer: bool,
-    url: String,
-}
-
-/// "v1.2.3" 을 숫자 묶음으로 읽는다.
-fn version(text: &str) -> Vec<u64> {
-    text.trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['.', '-', '+'])
-        .map_while(|part| part.parse().ok())
-        .collect()
-}
-
-/// 공개 저장소에 더 새 릴리스가 있는지 본다. 이 PC 의 정보는 보내지 않는다.
-#[tauri::command]
-pub async fn update_check() -> Reply<Update> {
-    blocking(|| {
-        let current = env!("CARGO_PKG_VERSION").to_string();
-        let resp = http::get(RELEASES_API, &[("Accept", "application/vnd.github+json")]).map_err(text)?;
-        let mut out = Update {
-            latest: current.clone(),
-            current,
-            newer: false,
-            url: RELEASES_PAGE.into(),
-        };
-        // 릴리스가 아직 하나도 없으면 404 가 온다. 그때는 지금 것이 가장 새 것이다.
-        if resp.status == 404 {
-            return Ok(out);
-        }
-        if !resp.ok() {
-            return Err(format!("새 버전을 확인하지 못했습니다({}).", resp.status));
-        }
-        let body = resp.json();
-        if let Some(tag) = body["tag_name"].as_str() {
-            out.newer = version(tag) > version(&out.current);
-            out.latest = tag.trim_start_matches(['v', 'V']).to_string();
-        }
-        if let Some(page) = body["html_url"].as_str().filter(|u| u.starts_with("https://github.com/")) {
-            out.url = page.to_string();
-        }
-        Ok(out)
-    })
-    .await
 }
 
 /// 기본 브라우저로 연다. `https://` 주소만 연다.
@@ -541,14 +558,6 @@ pub fn watermark_set(state: State<AppState>, spec: Option<WatermarkSpec>) -> Rep
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compares_versions() {
-        assert!(version("v0.2.0") > version("0.1.9"));
-        assert!(version("0.10.0") > version("0.9.3"));
-        assert!(version("1.0.0") == version("v1.0.0"));
-        assert!(version("0.1.0") <= version("0.1.0"));
-    }
 
     #[test]
     fn only_giphy_hosts() {

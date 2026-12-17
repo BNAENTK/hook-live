@@ -3,21 +3,17 @@
 import { $, el, invoke } from "./api.js";
 import { ask, choose, confirmBox } from "./dialogs.js";
 import { app, dirName, state } from "./shared.js";
+import { checkNow, openUpdate } from "./update.js";
+import { initCompat, loadCompat } from "./compat.js";
+import { collectHotkeys, drawHotkeys, hotkeyLabel, keyInput } from "./hotkeys.js";
+import { initGeneral, loadGeneral, saveGeneral } from "./general.js";
+import { drawStudioSettings } from "./studio-settings.js";
+import { collectOutputMore, fillOutputMore, initOutputMore, loadOutputMore } from "./output-more.js";
 
 const CANVASES = [[1920, 1080], [1280, 720], [2560, 1440], [3840, 2160], [1080, 1920]];
 const HEIGHTS = [[0, "방송 화면 크기 그대로"], [1080, "1080p 로 줄이기"], [720, "720p 로 줄이기"], [480, "480p 로 줄이기"], [360, "360p 로 줄이기"]];
 const RATES = [["cbr", "고정 비트레이트 (CBR)"], ["vbr", "가변 비트레이트 (VBR)"], ["cqp", "품질 고정 (CQP)"]];
 const SPEEDS = [["fast", "빠름 (PC 부담 적음)"], ["balanced", "균형"], ["quality", "화질 우선 (PC 부담 큼)"]];
-
-const BASE_ACTIONS = [
-  ["toggle_stream", "송출 시작 / 중지"],
-  ["toggle_record", "녹화 시작 / 중지"],
-  ["replay_save", "다시보기 클립 저장"],
-  ["replay_toggle", "다시보기 켜기 / 끄기"],
-  ["camera_toggle", "가상 카메라 시작 / 중지"],
-  ["take_scene", "대기 장면을 출력으로 전환 (스튜디오 모드)"],
-  ["screenshot", "스크린샷 찍기"],
-];
 
 let encoders = null; // 이 PC 에서 쓸 수 있는 인코더 [{id, name}]
 let rules = []; // 편집 중인 자동 장면 규칙 [{title, scene}]
@@ -58,93 +54,7 @@ function encoderOptions() {
   return [["auto", "자동 (이 PC 에 맞게 고름)"], ...(encoders ?? []).filter((e) => e.id !== "auto").map((e) => [e.id, e.name])];
 }
 
-// ── 단축키 ───────────────────────────────────────────────────────────
-
-/**
- * 누른 키를 "Ctrl+Shift+F9" 꼴로 적는다. 조합 키만 누른 상태면 null.
- * `single` 이면 조합 키 없이 글자 하나만 눌러도 받는다(눌러서 말하기).
- */
-function comboOf(e, single = false) {
-  let key = null;
-  if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3);
-  else if (/^Digit\d$/.test(e.code)) key = e.code.slice(5);
-  else if (/^Numpad\d$/.test(e.code)) key = `Num${e.code.slice(6)}`;
-  else if (/^F\d{1,2}$/.test(e.code)) key = e.code;
-  else if (["Space", "PageUp", "PageDown", "End", "Home", "Insert", "Delete"].includes(e.code)) key = e.code;
-  if (!key) return null;
-  const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
-  if (!mods.length && !single && !/^F\d/.test(key)) return null;
-  return [...mods, key].join("+");
-}
-
-function keyInput(value, action, single = false) {
-  return el("input", {
-    type: "text", readOnly: true, value: value ?? "", placeholder: "없음", "data-action": action,
-    onkeydown: (e) => {
-      if (e.key === "Tab") return;
-      e.preventDefault();
-      if (e.key === "Escape" || e.key === "Backspace") {
-        e.target.value = "";
-        return;
-      }
-      const combo = comboOf(e, single);
-      if (combo) e.target.value = combo;
-    },
-  });
-}
-
-// 예전 이름(scene_1)으로 저장된 단축키를 새 이름(scene:1)으로 옮긴다.
-function migrated(hotkeys) {
-  const out = {};
-  for (const [action, combo] of Object.entries(hotkeys ?? {})) {
-    const old = /^scene_(\d+)$/.exec(action);
-    const name = old ? `scene:${old[1]}` : action;
-    if (!(name in out) || !old) out[name] = combo;
-  }
-  return out;
-}
-
-function restLabel(action) {
-  if (action.startsWith("vis:")) return `소스 보이기 / 숨기기 · ${action.slice(4)} (다른 장면)`;
-  if (action.startsWith("mute:")) return "소리 끄기 / 켜기 · 지금 믹서에 없는 소리";
-  return action;
-}
-
-// 동작 목록은 화면이 정한다. 엔진은 받은 이름을 그대로 걸어 주기만 한다.
-function hotkeyGroups(saved) {
-  const s = state.snap;
-  const scenes = s?.scenes ?? [];
-  const names = [...new Set((s?.items ?? []).map((it) => it.name))];
-  const groups = [
-    ["방송", BASE_ACTIONS],
-    ["장면 바로 가기", Array.from({ length: 9 }, (_, i) => [`scene:${i + 1}`, scenes[i] ? `장면 ${i + 1} · ${scenes[i]}` : `장면 ${i + 1}`])],
-    ["소리 끄기 / 켜기", (s?.audio ?? []).map((a) => [`mute:${a.uuid}`, a.name])],
-    ["소스 보이기 / 숨기기 (지금 장면)", names.map((name) => [`vis:${name}`, name])],
-  ];
-  const known = new Set(groups.flatMap(([, rows]) => rows.map(([action]) => action)));
-  const rest = Object.keys(saved).filter((action) => !known.has(action)).map((action) => [action, restLabel(action)]);
-  if (rest.length) groups.push(["그 밖에 저장된 단축키", rest]);
-  return groups.filter(([, rows]) => rows.length);
-}
-
-/** 단축키 동작의 이름(알림에 쓴다). */
-export function hotkeyLabel(action) {
-  for (const [, rows] of hotkeyGroups(migrated(state.prefs?.hotkeys))) {
-    const found = rows.find(([id]) => id === action);
-    if (found) return found[1];
-  }
-  return restLabel(action);
-}
-
-function drawHotkeys() {
-  const saved = migrated(state.prefs.hotkeys);
-  $("hotkeys").replaceChildren(
-    ...hotkeyGroups(saved).flatMap(([title, rows]) => [
-      el("b", { class: "hotkeys-head", text: title }),
-      ...rows.flatMap(([action, label]) => [el("span", { text: label, title: label }), keyInput(saved[action], action)]),
-    ]),
-  );
-}
+// 단축키 목록은 hotkeys.js 가 그린다(동작 목록은 엔진의 표에서 온다).
 
 // ── 자동 장면 전환 규칙 ──────────────────────────────────────────────
 
@@ -254,7 +164,8 @@ function fill() {
 
   // 소리·단축키
   $("ptt-slot").replaceChildren(keyInput(p.ptt_key ?? "", "ptt", true));
-  drawHotkeys();
+  // 목록을 엔진에서 받아 오느라 조금 늦게 그려진다. 그 사이 저장을 눌러도 앞서 그린 값이 나간다.
+  drawHotkeys(p.hotkeys);
 
   // 자동화
   const auto = p.auto_scene ?? { enabled: false, rules: [], fallback: "" };
@@ -262,21 +173,21 @@ function fill() {
   rules = (auto.rules ?? []).map((r) => ({ title: r.title ?? "", scene: r.scene ?? "" }));
   drawRules();
   $("auto-fallback-slot").replaceChildren(sceneSelect(auto.fallback ?? "", "바꾸지 않음"));
+  $("set-tray-icon").checked = p.tray_icon !== false;
   $("set-tray").checked = !!p.tray_minimize;
 
   // 정보
-  $("set-update").checked = !!p.update_check;
+  $("set-update").checked = !!p.auto_update;
   $("about").textContent = `HooK Live · OBS 엔진(libobs) ${state.snap?.obs_version ?? ""} · GPL-3.0 자유 소프트웨어입니다. 소스 코드와 라이선스 전문은 프로그램 폴더의 COPYING 과 THIRD-PARTY 파일을 보세요.`;
 
   syncFields();
+  // 인코더별 설정, 영상·소리 형식, 네트워크, 녹화 파일 같은 고급 출력 설정(output-more.js).
+  fillOutputMore(p);
 }
 
 async function save() {
   const [width, height] = $("set-canvas").value.split("x").map(Number);
-  const hotkeys = {};
-  for (const input of $("hotkeys").querySelectorAll("input")) {
-    if (input.value) hotkeys[input.dataset.action] = input.value;
-  }
+  const hotkeys = collectHotkeys();
   let tracks = 0;
   for (const box of $("set-rec-tracks").querySelectorAll("input")) {
     if (box.checked) tracks |= 1 << Number(box.dataset.bit);
@@ -323,9 +234,15 @@ async function save() {
         rules: rules.filter((r) => r.title.trim() && r.scene).map((r) => ({ title: r.title.trim(), scene: r.scene })),
         fallback: $("auto-fallback-slot").querySelector("select")?.value ?? "",
       },
+      tray_icon: $("set-tray-icon").checked,
       tray_minimize: $("set-tray").checked,
-      update_check: $("set-update").checked,
+      auto_update: $("set-update").checked,
     };
+    // 고급 출력 설정을 덮어쓴다. 잘못 적은 칸이 있으면 저장하지 않고 알린다.
+    const problem = await collectOutputMore(prefs);
+    if (problem) return setSay(problem, true);
+    // 일반·접근성 설정은 프로필과 상관없이 따로 저장된다.
+    await saveGeneral();
     const saved = await invoke("prefs_save", { prefs });
     state.prefs = saved.prefs;
     app.apply(saved.snap);
@@ -420,16 +337,23 @@ export async function openSettings() {
   setSay("");
   showSection(section);
   try {
-    const [prefs] = await Promise.all([invoke("prefs_get"), loadEncoders()]);
+    const [prefs] = await Promise.all([invoke("prefs_get"), loadEncoders(), loadOutputMore()]);
     state.prefs = prefs;
     fill();
   } catch (e) {
     setSay(String(e), true);
   }
+  // 듣기 장치·미터·스튜디오 모드·프로젝터·가상 카메라 칸(고르는 대로 바로 저장된다).
+  drawStudioSettings();
   loadLibrary();
+  loadCompat();
+  loadGeneral();
 }
 
 export function initSettings() {
+  initCompat();
+  initGeneral();
+  initOutputMore(openSettings);
   for (const b of $("set-nav").querySelectorAll("button")) b.addEventListener("click", () => showSection(b.dataset.sec));
   for (const id of ["set-stream-rate", "set-rec-rate", "set-stream-enc", "set-rec-enc", "set-rec-format"]) {
     $(id).addEventListener("change", syncFields);
@@ -542,20 +466,67 @@ export function initSettings() {
       drawProfiles(await invoke("profile_new", { name }));
       state.prefs = await invoke("prefs_get");
       fill();
-      setSay(`지금 설정을 복사해 '${name}' 프로필을 만들었습니다.`);
+      setSay(`지금 설정을 복제해 '${name}' 프로필을 만들었습니다.`);
+    } catch (e) {
+      setSay(String(e), true);
+    }
+  });
+  $("profile-create").addEventListener("click", async () => {
+    const name = await ask("새 프로필 (기본값으로)", "이름", `프로필 ${profiles.names.length + 1}`);
+    if (!name) return;
+    try {
+      applyProfile(await invoke("profile_create", { name }));
+      setSay(`기본값으로 '${name}' 프로필을 만들었습니다.`);
+    } catch (e) {
+      setSay(String(e), true);
+    }
+    loadLibrary();
+  });
+  $("profile-rename").addEventListener("click", async () => {
+    const name = await ask("프로필 이름 바꾸기", "이름", profiles.current);
+    if (!name || name === profiles.current) return;
+    try {
+      drawProfiles(await invoke("profile_rename", { name }));
+      setSay("프로필 이름을 바꿨습니다.");
     } catch (e) {
       setSay(String(e), true);
     }
   });
   $("profile-remove").addEventListener("click", async () => {
-    const others = profiles.names.filter((name) => name !== profiles.current).map((name) => ({ id: name, name }));
-    if (!others.length) return;
-    const picked = await choose("지울 프로필", others, "지금 쓰는 프로필은 여기서 지우지 않습니다. 지우려면 먼저 다른 프로필로 바꾸세요.");
+    if (profiles.names.length <= 1) return;
+    const all = profiles.names.map((name) => ({ id: name, name: name === profiles.current ? `${name} (지금 쓰는 프로필)` : name }));
+    const picked = await choose("지울 프로필", all, "지금 쓰는 프로필을 지우면 다른 프로필로 먼저 바꾼 뒤 지웁니다.");
     if (!picked) return;
-    if (!(await confirmBox("프로필 삭제", `'${picked.name}' 프로필의 설정을 지웁니다. 되돌릴 수 없습니다.`, "삭제"))) return;
+    if (!(await confirmBox("프로필 삭제", `'${picked.id}' 프로필의 설정을 지웁니다. 되돌릴 수 없습니다.`, "삭제"))) return;
     try {
-      drawProfiles(await invoke("profile_remove", { name: picked.name }));
-      setSay(`'${picked.name}' 프로필을 지웠습니다.`);
+      const done = await invoke("profile_delete", { name: picked.id });
+      if (done.switched) applyProfile(done.switched);
+      drawProfiles(done.library);
+      setSay(done.switched ? `'${picked.id}' 프로필을 지우고 '${done.library.current}' 프로필로 바꿨습니다.` : `'${picked.id}' 프로필을 지웠습니다.`);
+    } catch (e) {
+      setSay(String(e), true);
+      loadLibrary();
+    }
+  });
+  $("profile-export").addEventListener("click", async () => {
+    const dir = await invoke("pick_folder", { title: "프로필을 내보낼 폴더 (이 안에 프로필 이름의 폴더가 생깁니다)" });
+    if (!dir) return;
+    try {
+      const made = await invoke("profile_export", { dir });
+      setSay(`내보냈습니다: ${made}`, false, { label: "폴더 열기", run: () => invoke("open_folder", { path: made }).catch(() => {}) });
+    } catch (e) {
+      setSay(String(e), true);
+    }
+  });
+  $("profile-import").addEventListener("click", async () => {
+    const dir = await invoke("pick_folder", { title: "가져올 프로필 폴더 (내보낼 때 생긴, 프로필 이름의 폴더)" });
+    if (!dir) return;
+    try {
+      const before = profiles.names;
+      const next = await invoke("profile_import", { dir });
+      drawProfiles(next);
+      const added = next.names.find((name) => !before.includes(name));
+      setSay(`'${added ?? "프로필"}' 을(를) 가져왔습니다. 위 목록에서 고르면 그 프로필로 바뀝니다.`);
     } catch (e) {
       setSay(String(e), true);
     }
@@ -567,12 +538,19 @@ export function initSettings() {
     note.classList.remove("is-error");
     note.textContent = "확인하는 중…";
     try {
-      const found = await invoke("update_check");
-      if (found.newer) {
-        note.textContent = `새 버전 ${found.latest} 이(가) 나왔습니다. 지금 버전은 ${found.current} 입니다.`;
-        note.append(el("button", { class: "link", type: "button", text: "받으러 가기", onclick: () => invoke("open_url", { url: found.url }).catch(() => {}) }));
-      } else {
+      const found = await checkNow();
+      if (found.status === "error") {
+        note.classList.add("is-error");
+        note.textContent = found.error;
+      } else if (found.status === "not-available") {
         note.textContent = `지금 가장 새 버전(${found.current})을 쓰고 있습니다.`;
+      } else if (!found.installed) {
+        note.textContent = `새 버전 ${found.version} 이(가) 나왔습니다. 설치하지 않고 돌리는 프로그램이라 직접 받아 설치해야 합니다.`;
+        note.append(el("button", { class: "link", type: "button", text: "설치 파일 받기", onclick: () => invoke("open_url", { url: found.manual }).catch(() => {}) }));
+      } else {
+        // 받는 중이거나 다 받은 상태도 여기로 온다. 팝업이 지금 단계에 맞는 단추를 보여 준다.
+        note.textContent = `새 버전 ${found.version} 이(가) 있습니다. 지금 버전은 ${found.current} 입니다.`;
+        note.append(el("button", { class: "link", type: "button", text: "업데이트", onclick: openUpdate }));
       }
     } catch (e) {
       note.classList.add("is-error");

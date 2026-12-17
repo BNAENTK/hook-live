@@ -7,18 +7,34 @@
 
 mod audio;
 mod collection;
+mod crash;
 mod edit;
 mod extras;
+pub mod ffmpeg;
+mod filters;
+mod fonts;
+pub mod frontend;
+pub mod geom;
 mod history;
+mod hotkey;
 mod items;
 mod logfile;
 mod media;
+mod missing;
 mod output;
+pub mod plugins;
 mod preview;
 mod projector;
 pub mod props;
 mod raw;
+mod scripting;
+mod select;
 mod service;
+pub mod startup;
+mod stats;
+mod transitions;
+mod ui;
+mod vcam;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -29,30 +45,44 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _};
 use libobs_wrapper::context::ObsContext;
-use libobs_wrapper::data::audio::ObsAudioInfo;
-use libobs_wrapper::data::video::ObsVideoInfoBuilder;
-use libobs_wrapper::enums::{ObsSamplesPerSecond, ObsSpeakerLayout};
 use libobs_wrapper::utils::{ObsPath, StartupInfo};
 use serde::{Deserialize, Serialize};
 
-pub use audio::{AudioDto, Levels};
+pub use audio::{hold_keys, hold_keys_rev, AudioDeviceDto, AudioDto, HoldKey, Levels, MeterDto};
+pub use projector::{ProjectorOptions, SavedProjector};
+pub use stats::{OutputStat, StatsDetail};
+pub use transitions::{
+    tbar_position, transition_stops, QuickTransition, StudioDto, StudioOptions, TransitionInfo, T_BAR_MAX,
+};
+pub use vcam::CameraOutput;
 pub use edit::{TransformDto, TransformPatch};
 pub use extras::{BgmBrief, BgmState, WatermarkSpec};
+pub use hotkey::{FilterTarget, HotkeyStatus, HotkeyTargets, ItemTarget, NamedTarget, SceneTarget};
 pub use items::{BoxDto, ChildDto, FilterDto, ItemDto};
+pub use fonts::installed_fonts;
+pub use missing::{MissingDto, MissingFix};
+pub use select::{DeinterlaceDto, EditSnap, ExistingDto, PickDto, ViewInfo};
 pub use media::{remux, MediaDto};
 pub use output::{
     encoder_choices, EncodeSettings, EncoderChoice, LiveState, RateControl, RecordOptions, Speed,
     StartReport, Stats, TargetSpec,
 };
+// OBS "고급" 출력 방식의 설정들(인코더별 설정, 영상 형식, 네트워크, 녹화 파일, 자동 구성 시험).
+pub use output::more;
+pub use output::more::{OutputMore, StartOptions, VideoMore};
 pub use preview::PreviewRect;
 pub use projector::{monitors, MonitorDto};
+pub use plugins::PluginInfo;
 pub use props::PropsDto;
+pub use scripting::ScriptDto;
+pub use service::{Protocol, ADDRESS_HELP};
+pub use ui::{qt_ready, serve_sent_messages};
 
 use audio::Meter;
 use output::{Outputs, STOP_GRACE};
 use preview::{Preview, PreviewShared};
 use projector::Projector;
-use raw::{cs, enum_ids, obs, st, Data, SendPtr, Source};
+use raw::{cs, obs, st, SendPtr, Source};
 
 /// 엔진 안에서 일이 생겼을 때(프로젝터 창을 눌렀을 때 등) 화면에 알리는 길.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -120,6 +150,8 @@ pub struct Size {
 
 #[derive(Serialize)]
 pub struct TransitionDto {
+    /// 전환의 이름. 같은 종류의 전환을 이름을 달리해 여러 개 둘 수 있다.
+    pub name: String,
     pub kind: String,
     pub ms: u32,
 }
@@ -141,7 +173,11 @@ pub struct Snapshot {
     pub selected: i64,
     pub audio: Vec<AudioDto>,
     pub transition: TransitionDto,
+    /// 전환 목록, 빠른 전환, T 바, 스튜디오 모드 옵션.
+    pub studio: StudioDto,
     pub recording: bool,
+    /// 녹화를 잠깐 멈춘 상태인지. 녹화 표시가 "녹화 중" 대신 "일시 정지"를 보여 주는 데 쓴다.
+    pub record_paused: bool,
     pub dual_recording: bool,
     pub camera_active: bool,
     pub replay_seconds: Option<u32>,
@@ -162,6 +198,8 @@ pub struct Snapshot {
     pub safe_area: bool,
     pub projectors: usize,
     pub bgm: Option<BgmBrief>,
+    /// 여럿 고르기, 복사해 둔 것, 미리보기 확대 같은 편집 상태.
+    pub edit: EditSnap,
 }
 
 /// 소스 추가 목록에 내놓는 종류: (OBS 종류 이름, 보여 줄 이름, 한 줄 설명).
@@ -192,10 +230,6 @@ pub(crate) const TRANSITIONS: [(&str, &str); 7] = [
     ("obs_stinger_transition", "영상으로 덮기(스팅어)"),
 ];
 
-/// 장면마다 따로 정한 전환을 장면의 숨은 설정에 적어 두는 이름.
-const SCENE_TR_KIND: &str = "hook_transition_kind";
-const SCENE_TR_MS: &str = "hook_transition_ms";
-
 /// 주 화면 출력 자리. 0 은 장면(전환), 1~6 은 늘 켜져 있는 소리 장치다.
 pub(crate) const WATERMARK_CHANNEL: u32 = 7;
 pub(crate) const BGM_CHANNEL: u32 = 8;
@@ -213,8 +247,8 @@ pub struct Engine {
     transition_ms: u32,
     /// 지금 출력 자리에 걸려 있는 전환의 종류.
     installed_kind: String,
-    /// 전환 종류별 설정(JSON). 스팅어의 영상 파일 같은 것.
-    transition_settings: HashMap<String, String>,
+    /// 이름 붙인 전환 목록, 빠른 전환, T 바, 스튜디오 모드 옵션.
+    tr: transitions::State,
     layout: Layout,
     selected: i64,
     vertical: Option<Vertical>,
@@ -231,6 +265,8 @@ pub struct Engine {
     redo: Vec<history::Point>,
     last_mark: Option<(String, Instant)>,
     clipboard: Option<edit::Clip>,
+    /// 여럿 고르기·끌기·복사해 둔 변형과 필터·미리보기 확대 상태.
+    edits: select::EditState,
     safe_area: bool,
     projectors: Vec<Projector>,
     notify: Option<Notify>,
@@ -238,6 +274,10 @@ pub struct Engine {
     watermark_spec: Option<WatermarkSpec>,
     bgm: Option<extras::Bgm>,
     usage: media::Usage,
+    /// 따로 불러온 플러그인과 그 결과.
+    plugins: Vec<PluginInfo>,
+    /// 스크립트 기능. 처음 쓸 때 켠다.
+    scripting: Option<scripting::Scripting>,
     /// 맨 마지막에 내려놓는다. 내려놓으면 libobs 가 꺼진다.
     context: Option<ObsContext>,
 }
@@ -254,6 +294,12 @@ impl Engine {
     /// (웹 페이지 소스의 쿠키·캐시 포함) 두고, `logs` 에 엔진 기록이 쌓인다. 정해 주지 않으면
     /// 플러그인이 실행한 자리에 폴더를 만들어 버린다.
     pub fn start(video: VideoSpec, home: &Path) -> anyhow::Result<Self> {
+        Self::start_with(video, home, &StartOptions::default())
+    }
+
+    /// [`Engine::start`] 와 같되, 켤 때만 정할 수 있는 값(출력 크기와 색 형식, 샘플레이트와 채널, 렌더러)을
+    /// 함께 받는다. 기본값이면 `start` 와 똑같이 켜진다.
+    pub fn start_with(video: VideoSpec, home: &Path, options: &StartOptions) -> anyhow::Result<Self> {
         let plugin_config = home.join("plugin_config");
         std::fs::create_dir_all(&plugin_config)
             .with_context(|| format!("폴더를 만들지 못했습니다: {}", plugin_config.display()))?;
@@ -262,26 +308,32 @@ impl Engine {
             .ok_or_else(|| anyhow!("자료 폴더 경로를 글자로 바꿀 수 없습니다."))?
             .to_owned();
         let logger = logfile::FileLog::open(&home.join("logs"));
-        let ovi = ObsVideoInfoBuilder::new()
-            .base_width(video.width)
-            .base_height(video.height)
-            .output_width(video.width)
-            .output_height(video.height)
-            .fps_num(video.fps)
-            .fps_den(1)
-            .build();
-        // 방송 플랫폼과 영상 편집기가 기본으로 쓰는 48kHz 로 맞춘다(libobs-wrapper 의 기본은 44.1kHz).
-        let audio = ObsAudioInfo::new(ObsSamplesPerSecond::F48000, ObsSpeakerLayout::Stereo, 0, false);
-        let context = StartupInfo::new()
+        // 기본값이면 출력 크기는 캔버스와 같고 fps 는 정수, 소리는 48kHz 스테레오다(`output/more.rs`).
+        let (ovi, audio) = output::more::startup(video, options);
+        // 플러그인과 스크립트가 묻는 것(지금 장면, 방송 중인지)에 대답할 준비를 먼저 한다.
+        // libobs 가 켜지면서 딸린 플러그인을 불러오므로 그보다 앞서야 한다.
+        frontend::install(home, video);
+        let context = match StartupInfo::new()
             .set_video_info(ovi)
             .set_audio_info(audio)
             .set_module_config_path(ObsPath::new(&plugin_config))
             .set_logger(Box::new(logger))
             .start()
-            .context("libobs 를 시작하지 못했습니다")?;
+        {
+            Ok(context) => context,
+            Err(e) => {
+                frontend::detach();
+                return Err(e).context("libobs 를 시작하지 못했습니다");
+            }
+        };
+        // 엔진이나 플러그인이 죽으면 까닭을 `logs\\crash.log` 에 남긴다.
+        crash::install(&home.join("logs"));
+        frontend::ready();
         // 소스 종류 이름과 설정 항목 이름을 OBS 의 한국어 번역으로 받는다.
         unsafe { obs::obs_set_locale(c"ko-KR".as_ptr()) };
         service::register();
+        // 플러그인이 "지금 송출 서비스"를 물으면 늘 무언가 돌려줄 수 있게 빈 것부터 둔다.
+        frontend::set_standby_service("", "");
 
         let mut engine = Self {
             scenes: Vec::new(),
@@ -292,7 +344,7 @@ impl Engine {
             transition_kind: String::new(),
             transition_ms: 300,
             installed_kind: String::new(),
-            transition_settings: HashMap::new(),
+            tr: transitions::State::default(),
             layout: Layout::Main,
             selected: 0,
             vertical: None,
@@ -309,6 +361,7 @@ impl Engine {
             redo: Vec::new(),
             last_mark: None,
             clipboard: None,
+            edits: select::EditState::default(),
             safe_area: false,
             projectors: Vec::new(),
             notify: None,
@@ -316,9 +369,11 @@ impl Engine {
             watermark_spec: None,
             bgm: None,
             usage: media::Usage::start(),
+            plugins: Vec::new(),
+            scripting: None,
             context: Some(context),
         };
-        engine.set_transition("fade_transition", 300)?;
+        engine.init_transitions()?;
         Ok(engine)
     }
 
@@ -367,10 +422,13 @@ impl Engine {
             selected: self.selected,
             audio: self.audio(),
             transition: TransitionDto {
+                name: self.tr.current.clone(),
                 kind: self.transition_kind.clone(),
                 ms: self.transition_ms,
             },
+            studio: self.studio_dto(),
             recording: self.outputs.recording(),
+            record_paused: self.outputs.recording_paused(),
             dual_recording: self.outputs.dual_recording(),
             camera_active: self.outputs.camera_active(),
             replay_seconds: self.outputs.replay_seconds(),
@@ -392,6 +450,7 @@ impl Engine {
             safe_area: self.safe_area,
             projectors: self.projectors.len(),
             bgm: self.bgm_brief(),
+            edit: self.edit_snap(),
         }
     }
 
@@ -488,20 +547,10 @@ impl Engine {
             self.current = self.program_index();
             self.program = on.then_some(self.current);
             self.selected = 0;
-            self.sync_shared();
+            // "장면 복제"를 켠 스튜디오 모드에서는 방송에 장면의 사본이 나간다. 모드를 켜고 끌 때
+            // 그에 맞는 것(사본 또는 장면 그대로)으로 바꿔 건다.
+            self.apply_program(false);
         }
-    }
-
-    pub fn take_scene(&mut self) -> anyhow::Result<()> {
-        let previous = self.program.ok_or_else(|| anyhow!("스튜디오 모드가 꺼져 있습니다."))?;
-        self.scene_at(self.current)?;
-        if previous != self.current {
-            self.program = Some(self.current);
-            self.current = previous;
-            self.selected = 0;
-            self.apply_program(true);
-        }
-        Ok(())
     }
 
     fn scene_at(&self, idx: usize) -> anyhow::Result<&Source> {
@@ -597,54 +646,6 @@ impl Engine {
         }
     }
 
-    fn transition_to(tr: &Source, scene: &Source, kind: &str, ms: u32, animate: bool) {
-        unsafe {
-            let animated = animate && kind != "cut_transition"
-                && ms > 0 && obs::obs_transition_start(
-                    tr.ptr(), obs::obs_transition_mode_OBS_TRANSITION_MODE_AUTO,
-                    ms, scene.ptr(),
-                );
-            if !animated {
-                obs::obs_transition_set(tr.ptr(), scene.ptr());
-            }
-        }
-    }
-
-    /// 이 장면으로 넘어올 때만 쓰도록 따로 정해 둔 전환.
-    fn scene_transition_of(scene: &Source) -> Option<(String, u32)> {
-        let private = unsafe { Data::from_owned(obs::obs_source_get_private_settings(scene.ptr())) }?;
-        let kind = private.get_str(SCENE_TR_KIND);
-        (!kind.is_empty()).then(|| (kind, private.get_int(SCENE_TR_MS).clamp(0, 5000) as u32))
-    }
-
-    fn apply_program(&mut self, animate: bool) {
-        let program = self.program_index();
-        let (kind, ms) = self
-            .scenes
-            .get(program)
-            .and_then(Self::scene_transition_of)
-            .unwrap_or_else(|| (self.transition_kind.clone(), self.transition_ms));
-        if animate || self.transition.is_none() {
-            if let Err(e) = self.install_transition(&kind) {
-                log::warn!("전환 효과를 걸지 못했다: {e:#}");
-            }
-        }
-        let kind = self.installed_kind.clone();
-        if let Some(scene) = self.scenes.get(program) {
-            if let Some(tr) = &self.transition {
-                Self::transition_to(tr, scene, &kind, ms, animate);
-            } else {
-                unsafe { obs::obs_set_output_source(0, scene.ptr()) };
-            }
-        }
-        if let Some(v) = &self.vertical {
-            if let Some(scene) = self.vertical_scene(program) {
-                Self::transition_to(&v.transition, &scene, &kind, ms, animate);
-            }
-        }
-        self.sync_shared();
-    }
-
     /// 미리보기 그리기 콜백이 보는 값을 지금 상태에 맞춘다.
     fn sync_shared(&self) {
         let scene = self.edit_scene();
@@ -652,163 +653,19 @@ impl Engine {
             let mut state = self.shared.lock();
             state.canvas = SendPtr(self.vertical.as_ref().map_or(ptr::null_mut(), |v| v.canvas));
             state.vertical = self.layout == Layout::Vertical && self.vertical.is_some();
-            state.set_scene(scene, self.program.is_some_and(|p| p != self.current));
+            // 방송에 사본이 나가는 동안에는 같은 장면이어도 미리보기에 편집 중인 장면을 그대로 그린다.
+            let staged = self.program.is_some_and(|p| p != self.current || self.studio_options().duplicate_scene);
+            state.set_scene(scene, staged);
             state.item = self.selected;
+            state.items = self.selection();
+            state.view = self.edits.view;
+            state.spacing = self.edits.spacing;
             state.safe = self.safe_area;
             let mut monitor = self.monitor_shared.lock();
             monitor.canvas = SendPtr(state.canvas.0);
             monitor.vertical = if self.program.is_some() { state.vertical } else { !state.vertical };
         }
         self.sync_projectors(false);
-    }
-
-    // ── 장면 전환 ─────────────────────────────────────────────────────
-
-    pub fn transition_kinds(&self) -> Vec<KindDto> {
-        let registered = enum_ids(obs::obs_enum_transition_types);
-        TRANSITIONS
-            .iter()
-            .filter(|(id, _)| registered.iter().any(|r| r == id))
-            .map(|(id, name)| KindDto {
-                id: (*id).into(),
-                name: (*name).into(),
-                hint: String::new(),
-            })
-            .collect()
-    }
-
-    /// 기본 전환을 정한다. 장면에 따로 정한 전환이 없으면 이것으로 넘어간다.
-    pub fn set_transition(&mut self, kind: &str, ms: u32) -> anyhow::Result<()> {
-        self.install_transition(kind)?;
-        self.transition_kind = kind.to_string();
-        self.transition_ms = ms.min(5000);
-        Ok(())
-    }
-
-    fn transition_data(&self, kind: &str) -> Option<Data> {
-        self.transition_settings.get(kind).and_then(|json| Data::from_json(json))
-    }
-
-    /// 출력 자리에 `kind` 전환을 건다. 지금 나가고 있는 장면은 그대로 이어받는다.
-    fn install_transition(&mut self, kind: &str) -> anyhow::Result<()> {
-        if self.transition.is_some() && self.installed_kind == kind {
-            return Ok(());
-        }
-        let settings = self.transition_data(kind);
-        let tr = Source::create_private(kind, "장면 전환", settings.as_ref())
-            .ok_or_else(|| anyhow!("전환 효과를 만들지 못했습니다."))?;
-        let other = match self.vertical.is_some() {
-            true => Some(
-                Source::create_private(kind, "세로 장면 전환", settings.as_ref())
-                    .ok_or_else(|| anyhow!("세로 전환 효과를 만들지 못했습니다."))?,
-            ),
-            false => None,
-        };
-        let program = self.program_index();
-        unsafe {
-            let showing = self
-                .transition
-                .as_ref()
-                .and_then(|old| Source::from_owned(obs::obs_transition_get_active_source(old.ptr())))
-                .or_else(|| self.scenes.get(program).cloned());
-            if let Some(scene) = showing {
-                obs::obs_transition_set(tr.ptr(), scene.ptr());
-            }
-            obs::obs_set_output_source(0, tr.ptr());
-        }
-        if let Some(other) = other {
-            let fallback = self.vertical_scene(program);
-            if let Some(v) = &mut self.vertical {
-                unsafe {
-                    obs::obs_transition_set_size(other.ptr(), v.width, v.height);
-                    let showing =
-                        Source::from_owned(obs::obs_transition_get_active_source(v.transition.ptr()))
-                            .or(fallback);
-                    if let Some(scene) = showing {
-                        obs::obs_transition_set(other.ptr(), scene.ptr());
-                    }
-                    obs::obs_canvas_set_channel(v.canvas, 0, other.ptr());
-                }
-                v.transition = other;
-            }
-        }
-        self.transition = Some(tr);
-        self.installed_kind = kind.to_string();
-        Ok(())
-    }
-
-    /// 저장해 둔 전환 설정을 되살린다. 프로그램을 켤 때 부른다.
-    pub fn restore_transition_settings(&mut self, settings: &HashMap<String, String>) {
-        self.transition_settings = settings.clone();
-        // 이미 걸려 있는 전환에도 바로 먹인다.
-        let kind = self.installed_kind.clone();
-        if let Some(data) = self.transition_data(&kind) {
-            if let Some(tr) = &self.transition {
-                tr.update(&data);
-            }
-            if let Some(v) = &self.vertical {
-                v.transition.update(&data);
-            }
-        }
-    }
-
-    /// `kind` 전환의 설정 항목(스팅어의 영상 파일, 닦아내기의 무늬 등).
-    pub fn transition_props(&mut self, kind: &str) -> anyhow::Result<PropsDto> {
-        Ok(props::describe(&self.transition_for_edit(kind)?))
-    }
-
-    /// 전환 설정을 고친다. 바뀐 설정 전체(JSON)를 같이 돌려주니 저장해 두었다가
-    /// 다음에 켤 때 [`Engine::restore_transition_settings`] 로 넘긴다.
-    pub fn update_transition(
-        &mut self,
-        kind: &str,
-        patch: &serde_json::Value,
-    ) -> anyhow::Result<(PropsDto, String)> {
-        let source = self.transition_for_edit(kind)?;
-        props::apply(&source, patch)?;
-        let json = source.settings().json();
-        self.transition_settings.insert(kind.to_string(), json.clone());
-        if self.installed_kind == kind {
-            if let (Some(v), Some(data)) = (&self.vertical, Data::from_json(&json)) {
-                v.transition.update(&data);
-            }
-        }
-        Ok((props::describe(&source), json))
-    }
-
-    fn transition_for_edit(&self, kind: &str) -> anyhow::Result<Source> {
-        if self.installed_kind == kind {
-            if let Some(tr) = &self.transition {
-                return Ok(tr.clone());
-            }
-        }
-        Source::create_private(kind, "전환 설정", self.transition_data(kind).as_ref())
-            .ok_or_else(|| anyhow!("전환 효과를 만들지 못했습니다."))
-    }
-
-    /// `idx` 장면으로 넘어올 때만 쓰는 전환. 없으면 기본 전환을 쓴다.
-    pub fn scene_transition(&self, idx: usize) -> anyhow::Result<Option<TransitionDto>> {
-        Ok(Self::scene_transition_of(self.scene_at(idx)?).map(|(kind, ms)| TransitionDto { kind, ms }))
-    }
-
-    pub fn set_scene_transition(&mut self, idx: usize, kind: Option<&str>, ms: u32) -> anyhow::Result<()> {
-        let scene = self.scene_at(idx)?;
-        let private = unsafe { Data::from_owned(obs::obs_source_get_private_settings(scene.ptr())) }
-            .ok_or_else(|| anyhow!("장면 설정을 읽지 못했습니다."))?;
-        match kind.filter(|k| !k.is_empty()) {
-            Some(kind) => {
-                if !enum_ids(obs::obs_enum_transition_types).iter().any(|id| id == kind) {
-                    bail!("그런 전환 효과가 없습니다.");
-                }
-                private.set_str(SCENE_TR_KIND, kind);
-                private.set_int(SCENE_TR_MS, ms.min(5000) as i64);
-            }
-            None => {
-                private.erase(SCENE_TR_KIND);
-                private.erase(SCENE_TR_MS);
-            }
-        }
-        Ok(())
     }
 
     // ── 화면 설정 ─────────────────────────────────────────────────────
@@ -842,12 +699,15 @@ impl Engine {
             ovi.output_height = video.height;
             ovi.fps_num = video.fps;
             ovi.fps_den = 1;
+            // 출력(축소) 크기, 분수 fps, 색 형식처럼 캔버스 밖에서 정한 값을 덮는다. 정한 것이 없으면 그대로다.
+            output::more::shape(&mut ovi, video);
             obs::obs_reset_video(&mut ovi)
         };
         if code != obs::OBS_VIDEO_SUCCESS as i32 {
             bail!("영상 설정을 바꾸지 못했습니다(코드 {code}).");
         }
         self.video = video;
+        frontend::set_video(video);
         if had_vertical {
             self.set_vertical(true)?;
         }
@@ -863,13 +723,8 @@ impl Engine {
         if on {
             let width = self.video.width.min(self.video.height);
             let height = self.video.width.max(self.video.height);
-            let kind = match self.installed_kind.is_empty() {
-                true => self.transition_kind.clone(),
-                false => self.installed_kind.clone(),
-            };
-            let transition =
-                Source::create_private(&kind, "세로 장면 전환", self.transition_data(&kind).as_ref())
-                    .ok_or_else(|| anyhow!("세로 전환 효과를 만들지 못했습니다."))?;
+            // 지금 걸려 있는 전환의 세로 짝을 쓴다. 설정(스팅어 영상 등)이 가로와 같다.
+            let transition = self.installed_twin(width, height)?;
             let canvas = unsafe {
                 let mut ovi: obs::obs_video_info = std::mem::zeroed();
                 if !obs::obs_get_video_info(&mut ovi) {
@@ -919,6 +774,8 @@ impl Engine {
                 obs::obs_canvas_release(main);
             }
             self.vertical = None;
+            // 세로 전환이 붙잡고 있던 세로 장면도 놓는다.
+            self.drop_twins();
         }
         self.apply_program(false);
         self.apply_watermark();
@@ -1029,11 +886,16 @@ impl Engine {
             .map_or(ptr::null_mut(), |v| unsafe {
                 obs::obs_canvas_get_video(v.canvas)
             });
-        self.outputs.start_stream(targets, settings, vertical_video, vertical_kbps, delay_sec)
+        // 플러그인에 "곧 켠다"를 먼저 알린다. 켜지 못하면 "꺼졌다"로 짝을 맞춘다.
+        frontend::about_to(0, true);
+        self.outputs
+            .start_stream(targets, settings, vertical_video, vertical_kbps, delay_sec)
+            .inspect_err(|_| frontend::failed(0))
     }
 
     pub fn stop_stream(&mut self) -> anyhow::Result<()> {
-        self.outputs.stop_stream(STOP_GRACE)
+        frontend::about_to(0, false);
+        self.outputs.stop_stream(STOP_GRACE).inspect_err(|_| frontend::failed(0))
     }
 
     pub fn start_recording(
@@ -1055,7 +917,10 @@ impl Engine {
             }
         };
         if video.is_null() { bail!("녹화할 화면을 찾지 못했습니다."); }
-        self.outputs.start_recording(path, format, settings, layout, video, options)
+        frontend::about_to(1, true);
+        self.outputs
+            .start_recording(path, format, settings, layout, video, options)
+            .inspect_err(|_| frontend::failed(1))
     }
 
     pub fn record_pair(&mut self, main: &Path, vertical: &Path, format: &str, settings: EncodeSettings, options: RecordOptions) -> anyhow::Result<()> {
@@ -1073,21 +938,27 @@ impl Engine {
     }
 
     pub fn camera(&mut self, enabled: bool) -> anyhow::Result<()> {
-        self.outputs.camera(enabled)
+        // 무엇을 내보낼지(방송 화면, 미리보기, 장면, 소스)는 `vcam` 모듈이 정해 둔 대로 따른다.
+        self.switch_camera(enabled)
     }
 
     pub fn start_replay(&mut self, dir: &Path, seconds: u32, settings: EncodeSettings) -> anyhow::Result<()> {
-        self.outputs.start_replay(dir, seconds, settings)
+        frontend::about_to(2, true);
+        self.outputs.start_replay(dir, seconds, settings).inspect_err(|_| frontend::failed(2))
     }
 
     pub fn save_replay(&mut self) -> anyhow::Result<()> { self.outputs.save_replay() }
 
-    pub fn stop_replay(&mut self) -> anyhow::Result<()> { self.outputs.stop_replay() }
+    pub fn stop_replay(&mut self) -> anyhow::Result<()> {
+        frontend::about_to(2, false);
+        self.outputs.stop_replay().inspect_err(|_| frontend::failed(2))
+    }
 
     pub fn any_output(&self) -> bool { self.outputs.any_active() }
 
     pub fn stop_recording(&mut self) -> anyhow::Result<PathBuf> {
-        self.outputs.stop_recording(STOP_GRACE)
+        frontend::about_to(1, false);
+        self.outputs.stop_recording(STOP_GRACE).inspect_err(|_| frontend::failed(1))
     }
 
     pub fn streaming(&self) -> bool {
@@ -1101,7 +972,7 @@ impl Engine {
     // ── 소스 종류 ─────────────────────────────────────────────────────
 
     pub fn source_kinds(&self) -> Vec<KindDto> {
-        SOURCE_KINDS
+        let mut out: Vec<KindDto> = SOURCE_KINDS
             .iter()
             .filter(|(kind, _, _)| latest_input_id(kind).is_some())
             .map(|(kind, name, hint)| KindDto {
@@ -1109,7 +980,230 @@ impl Engine {
                 name: (*name).into(),
                 hint: (*hint).into(),
             })
-            .collect()
+            .collect();
+        // 그 밖에 등록된 종류(플러그인이 더한 소스, 캡처 카드 드라이버)는 OBS 가 붙인 이름으로 뒤에 붙인다.
+        // OBS 가 "더는 쓰지 말라"고 표시한 종류는 뺀다.
+        const HIDE: u32 = obs::OBS_SOURCE_CAP_DISABLED | obs::OBS_SOURCE_DEPRECATED;
+        for (id, plain) in plugins::input_types() {
+            let known = SOURCE_KINDS.iter().any(|(kind, _, _)| *kind == plain) || out.iter().any(|k| k.id == plain);
+            let flags = unsafe { obs::obs_get_source_output_flags(cs(&id).as_ptr()) };
+            if known || flags & HIDE != 0 || latest_input_id(&plain).as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            out.push(KindDto {
+                name: display_name(&id),
+                id: plain,
+                hint: "플러그인·드라이버".into(),
+            });
+        }
+        out
+    }
+
+    // ── 플러그인 ──────────────────────────────────────────────────────
+
+    /// 따로 넣은 OBS 플러그인을 불러온다. 장면 묶음을 불러오기 전에 한 번만 부른다.
+    /// `obs_too` 면 OBS 가 쓰는 플러그인 폴더(`%ProgramData%\\obs-studio\\plugins`)도 본다.
+    pub fn load_plugins(&mut self, home: &Path, obs_too: bool) {
+        self.plugins = plugins::load_all(home, obs_too);
+    }
+
+    pub fn plugins(&self) -> Vec<PluginInfo> {
+        self.plugins.clone()
+    }
+
+    // ── 스크립트 ──────────────────────────────────────────────────────
+
+    fn scripting(&mut self) -> anyhow::Result<&mut scripting::Scripting> {
+        // 안전 모드에서는 스크립트를 올리지 않는다. 넣어 둔 목록은 설정 파일에 그대로 남는다.
+        if startup::safe_mode() {
+            bail!("안전 모드에서는 스크립트를 쓰지 않습니다. 보통 방식으로 다시 켜 주세요.");
+        }
+        if self.scripting.is_none() {
+            self.scripting = Some(scripting::Scripting::start()?);
+        }
+        Ok(self.scripting.as_mut().expect("방금 채웠다"))
+    }
+
+    /// Python 스크립트를 쓸 수 있게 한다. `dir` 은 Python 설치 폴더다.
+    pub fn enable_python(&mut self, dir: &str) -> anyhow::Result<()> {
+        self.scripting()?.enable_python(dir)
+    }
+
+    pub fn python_ready(&self) -> bool {
+        self.scripting.as_ref().is_some_and(scripting::Scripting::python_ready)
+    }
+
+    pub fn script_add(&mut self, path: &str, settings: Option<&serde_json::Value>) -> anyhow::Result<()> {
+        self.scripting()?.add(path, settings)
+    }
+
+    pub fn script_remove(&mut self, idx: usize) -> anyhow::Result<()> {
+        self.scripting()?.remove(idx)
+    }
+
+    pub fn script_reload(&mut self, idx: usize) -> anyhow::Result<()> {
+        self.scripting()?.reload(idx)
+    }
+
+    pub fn scripts(&self) -> Vec<ScriptDto> {
+        self.scripting.as_ref().map(scripting::Scripting::list).unwrap_or_default()
+    }
+
+    /// 저장해 둘 것: 스크립트 경로와 설정 값.
+    pub fn scripts_saved(&self) -> Vec<(String, serde_json::Value)> {
+        self.scripting.as_ref().map(scripting::Scripting::saved).unwrap_or_default()
+    }
+
+    pub fn script_props(&mut self, idx: usize) -> anyhow::Result<PropsDto> {
+        self.scripting()?.props(idx)
+    }
+
+    pub fn script_update(&mut self, idx: usize, patch: &serde_json::Value) -> anyhow::Result<()> {
+        self.scripting()?.update(idx, patch)
+    }
+
+    pub fn script_click(&mut self, idx: usize, name: &str) -> anyhow::Result<()> {
+        self.scripting()?.click(idx, name)
+    }
+
+    pub fn script_log(&mut self, idx: usize) -> anyhow::Result<Vec<String>> {
+        self.scripting()?.log(idx)
+    }
+
+    // ── 프런트엔드 API ────────────────────────────────────────────────
+
+    /// 지금 상태를 플러그인·스크립트가 보는 쪽에 적고, 달라진 것을 알린다.
+    /// 프로그램이 짧은 간격으로 부른다. 알린 것이 있으면 true.
+    pub fn frontend_sync(&mut self) -> bool {
+        // 전환이 끝났으면 미뤄 둔 맞바꾸기를 한다.
+        let adopted = self.settle_transition() | self.adopt_scenes();
+        for action in frontend::take_undo() {
+            self.push_plugin_undo(action);
+        }
+        let (outputs, service) = self.outputs.frontend_ptrs();
+        // 고를 수 있는 전환 전부, 끝난 전환, T 바의 자리를 알린다.
+        frontend::set_transitions(self.transition_list().into_iter().map(|(_, source)| source).collect());
+        frontend::poll_transitions();
+        let told = frontend::sync(frontend::Now {
+            scenes: self.scenes.clone(),
+            program: self.scenes.get(self.program_index()).cloned(),
+            preview: self.scenes.get(self.current).cloned(),
+            transition: self.transition.clone(),
+            transition_ms: self.transition_ms,
+            studio: self.program.is_some(),
+            streaming: self.outputs.streaming(),
+            recording: self.outputs.recording(),
+            paused: self.outputs.recording_paused(),
+            replay: self.outputs.replay_seconds().is_some(),
+            camera: self.outputs.camera_active(),
+            outputs,
+            service,
+            record_path: self.outputs.recording_path().map(|p| p.display().to_string()),
+            last_clip: self.outputs.last_clip(),
+        });
+        adopted || told
+    }
+
+    /// 플러그인이 libobs 로 직접 만든 장면을 목록에 받아들이고, 직접 지운 장면을 목록에서 뺀다.
+    /// obs-websocket 의 `CreateScene`, `RemoveScene` 같은 요청이 이렇게 한다. OBS 화면 프로그램은 libobs 의
+    /// 신호를 받아 따라가는데, 여기서는 [`Engine::frontend_sync`] 가 돌 때마다 견주어 본다. 달라졌으면 true.
+    fn adopt_scenes(&mut self) -> bool {
+        unsafe extern "C" fn collect(data: *mut c_void, source: *mut obs::obs_source_t) -> bool {
+            if let Some(source) = Source::from_borrowed(source) {
+                (*(data as *mut Vec<Source>)).push(source);
+            }
+            true
+        }
+        let mut found: Vec<Source> = Vec::new();
+        unsafe { obs::obs_enum_scenes(Some(collect), &mut found as *mut Vec<Source> as *mut c_void) };
+        let mut changed = false;
+        for scene in found {
+            let known = self.scenes.iter().chain(self.held.iter()).any(|s| s.ptr() == scene.ptr());
+            // 세로 화면용 짝은 이쪽이 따로 챙기는 장면이다. 묶음(그룹)도 libobs 에서는 장면의 한 갈래라 같이
+            // 나오지만 장면 목록에 넣을 것이 아니다.
+            let skip = scene.name().ends_with(VERTICAL_SUFFIX)
+                || unsafe { obs::obs_source_is_group(scene.ptr()) || obs::obs_source_removed(scene.ptr()) };
+            if known || skip {
+                continue;
+            }
+            log::info!("플러그인이 만든 장면을 목록에 넣는다: {}", scene.name());
+            self.scenes.push(scene);
+            if self.vertical.is_some() {
+                if let Err(e) = self.ensure_vertical_scene(self.scenes.len() - 1) {
+                    log::warn!("플러그인이 만든 장면의 세로 짝을 만들지 못했다: {e:#}");
+                }
+            }
+            changed = true;
+        }
+        let mut idx = 0;
+        while idx < self.scenes.len() {
+            let gone = unsafe { obs::obs_source_removed(self.scenes[idx].ptr()) };
+            if !gone || self.scenes.len() <= 1 {
+                idx += 1;
+                continue;
+            }
+            log::info!("플러그인이 지운 장면을 목록에서 뺀다: {}", self.scenes[idx].name());
+            let vertical = self.vertical_scene(idx);
+            let scene = self.scenes.remove(idx);
+            if let Some(program) = &mut self.program {
+                if idx < *program || *program >= self.scenes.len() {
+                    *program = program.saturating_sub(1);
+                }
+            }
+            if self.current >= idx && self.current > 0 {
+                self.current -= 1;
+            }
+            self.selected = 0;
+            self.apply_program(false);
+            if let Some(v) = vertical {
+                let ptr = v.ptr();
+                self.held.retain(|h| h.ptr() != ptr);
+                v.remove();
+            }
+            drop(scene);
+            changed = true;
+        }
+        changed
+    }
+
+    // ── 녹화 중에 하는 일 ─────────────────────────────────────────────
+
+    pub fn recording_paused(&self) -> bool {
+        self.outputs.recording_paused()
+    }
+
+    /// 녹화를 잠깐 멈추거나 잇는다.
+    pub fn pause_recording(&mut self, pause: bool) -> anyhow::Result<()> {
+        self.outputs.pause_recording(pause)
+    }
+
+    /// 녹화 파일을 지금 나눈다.
+    pub fn split_recording(&mut self) -> anyhow::Result<()> {
+        self.outputs.split_recording()
+    }
+
+    /// 녹화 파일에 챕터 표시를 넣는다(MP4 만).
+    pub fn add_chapter(&mut self, name: &str) -> anyhow::Result<()> {
+        self.outputs.add_chapter(name)
+    }
+
+    /// 이름으로 장면 번호를 찾는다.
+    pub fn scene_index(&self, name: &str) -> Option<usize> {
+        self.scenes.iter().position(|s| s.name() == name)
+    }
+
+    /// 방송에 나가는 장면을 바꾼다. 스튜디오 모드에서는 미리보기 장면은 그대로 두고 방송 장면만 바꾼다.
+    pub fn set_program_scene(&mut self, idx: usize) -> anyhow::Result<()> {
+        self.scene_at(idx)?;
+        match self.program {
+            None => self.select_scene(idx),
+            Some(now) if now == idx => Ok(()),
+            Some(_) => {
+                self.program = Some(idx);
+                self.apply_program(true);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1117,6 +1211,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let began = Instant::now();
         let step = |what: &str| log::info!("엔진 종료: {what} ({} ms)", began.elapsed().as_millis());
+        // 스크립트와 플러그인이 쥔 것을 먼저 놓게 한다(OBS 가 꺼질 때와 같은 순서).
+        frontend::fire(frontend::event::SCRIPTING_SHUTDOWN);
+        self.scripting = None;
+        frontend::fire(frontend::event::EXIT);
+        step("스크립트 내림");
         self.outputs.shutdown();
         step("출력 멈춤");
         self.close_preview();
@@ -1141,8 +1240,10 @@ impl Drop for Engine {
                 obs::obs_set_output_source(channel, ptr::null_mut());
             }
         }
+        self.drop_copies();
         self.vertical = None;
         self.transition = None;
+        self.drop_transitions();
         drain_destroy_queue();
         step("장면과 소스 지움");
         if had_browser {
@@ -1152,6 +1253,12 @@ impl Drop for Engine {
             step("웹 페이지 닫힘 기다림");
         }
         self.usage.stop();
+        // Qt 에 붙는 플러그인은 화면 스레드가 살아 있을 때 그 스레드에서 내린다.
+        // 플러그인은 내려가면서 제 독을 지운다. 그 전에 독 자리를 맞추는 일을 멈춘다.
+        frontend::stop_docks();
+        plugins::unload_ui_modules();
+        step("Qt 플러그인 내림");
+        frontend::uninstall();
         self.context = None;
         // libobs-wrapper 는 여기서 종료를 부탁만 하고 기다리지 않는다. 그대로 프로세스가 끝나면
         // OBS 스레드가 살아 있는 채로 DLL 이 내려가, 브라우저 플러그인(CEF)이 충돌한다

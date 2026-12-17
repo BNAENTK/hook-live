@@ -776,13 +776,116 @@ fn youtube_stream(app: &AppHandle) -> anyhow::Result<(String, String, String)> {
     read(&made).ok_or_else(|| anyhow!("유튜브가 스트림 키를 주지 않았습니다."))
 }
 
+/// 유튜브 방송을 만들 때 고르는 것. 값의 이름은 YouTube Live Streaming API 가 쓰는 그대로다.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct YoutubeOptions {
+    /// 공개 범위: public(공개), unlisted(일부 공개), private(비공개)
+    pub privacy: String,
+    /// 아동용 방송인지.
+    pub made_for_kids: bool,
+    /// 지연 시간: normal(보통), low(낮음), ultraLow(매우 낮음)
+    pub latency: String,
+    /// 유튜브에 예약해 둔 방송의 번호. 있으면 새로 만들지 않고 그 방송에 송출을 잇는다.
+    pub broadcast: Option<String>,
+}
+
+impl Default for YoutubeOptions {
+    fn default() -> Self {
+        // 이 고르기가 없던 때와 같다: 공개, 아동용 아님, 지연은 유튜브 기본.
+        Self { privacy: "public".into(), made_for_kids: false, latency: "normal".into(), broadcast: None }
+    }
+}
+
+impl YoutubeOptions {
+    fn cleaned(mut self) -> Self {
+        if !["public", "unlisted", "private"].contains(&self.privacy.as_str()) {
+            self.privacy = "public".into();
+        }
+        if !["normal", "low", "ultraLow"].contains(&self.latency.as_str()) {
+            self.latency = "normal".into();
+        }
+        self.broadcast = self.broadcast.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        self
+    }
+
+    fn privacy_name(&self) -> &'static str {
+        match self.privacy.as_str() {
+            "unlisted" => "일부 공개",
+            "private" => "비공개",
+            _ => "공개",
+        }
+    }
+}
+
+/// `liveBroadcasts.insert` 에 보낼 몸통. `start` 는 예정 시작 시각(RFC 3339)이다.
+fn youtube_broadcast_body(title: &str, start: &str, options: &YoutubeOptions) -> Value {
+    json!({
+        "snippet": { "title": title, "scheduledStartTime": start },
+        "status": { "privacyStatus": options.privacy, "selfDeclaredMadeForKids": options.made_for_kids },
+        "contentDetails": {
+            "enableAutoStart": true,
+            "enableAutoStop": true,
+            "latencyPreference": options.latency,
+        },
+    })
+}
+
+/// 유튜브에 예약해 둔(아직 시작하지 않은) 방송.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Upcoming {
+    id: String,
+    title: String,
+    /// 예정 시작 시각(RFC 3339). 정하지 않았으면 비어 있다.
+    scheduled: String,
+    privacy: String,
+    /// 송출이 들어오면 저절로 방송이 켜지는지. 아니면 유튜브 스튜디오에서 시작을 눌러야 한다.
+    auto_start: bool,
+}
+
+/// `liveBroadcasts.list` 의 응답에서 예약 방송을 읽는다.
+fn upcoming_of(list: &Value) -> Vec<Upcoming> {
+    list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            Some(Upcoming {
+                id: b["id"].as_str()?.to_string(),
+                title: b["snippet"]["title"].as_str().unwrap_or_default().to_string(),
+                scheduled: b["snippet"]["scheduledStartTime"].as_str().unwrap_or_default().to_string(),
+                privacy: b["status"]["privacyStatus"].as_str().unwrap_or_default().to_string(),
+                auto_start: b["contentDetails"]["enableAutoStart"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn youtube_upcoming(app: &AppHandle) -> anyhow::Result<Vec<Upcoming>> {
+    let list = api(
+        app,
+        "youtube",
+        "GET",
+        &format!("{YOUTUBE_API}/liveBroadcasts?part=snippet,status,contentDetails&broadcastStatus=upcoming&broadcastType=all&maxResults=50"),
+        None,
+    )?;
+    Ok(upcoming_of(&list))
+}
+
 #[derive(Serialize)]
 pub struct Applied {
     targets: Vec<TargetView>,
     note: String,
 }
 
-fn apply(app: &AppHandle, id: &str, title: &str, category: Option<&str>, layout: Layout) -> anyhow::Result<Applied> {
+fn apply(
+    app: &AppHandle,
+    id: &str,
+    title: &str,
+    category: Option<&str>,
+    layout: Layout,
+    youtube: &YoutubeOptions,
+) -> anyhow::Result<Applied> {
     let s = spec(id)?;
     let title = title.trim();
     let category = category.map(str::trim).filter(|c| !c.is_empty());
@@ -804,23 +907,40 @@ fn apply(app: &AppHandle, id: &str, title: &str, category: Option<&str>, layout:
             ("rtmp://live.twitch.tv/app".to_string(), key.to_string(), "트위치 방송 정보를 바꾸고 송출 대상을 넣었습니다.".to_string())
         }
         "youtube" => {
-            let title = if title.is_empty() { "HooK Live 방송" } else { title };
             let (server, key, stream_id) = youtube_stream(app)?;
-            let made = api(
-                app,
-                id,
-                "POST",
-                &format!("{YOUTUBE_API}/liveBroadcasts?part=snippet,status,contentDetails"),
-                Some(&json!({
-                    "snippet": {
-                        "title": title,
-                        "scheduledStartTime": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    },
-                    "status": { "privacyStatus": "public", "selfDeclaredMadeForKids": false },
-                    "contentDetails": { "enableAutoStart": true, "enableAutoStop": true },
-                })),
-            )?;
-            let bid = made["id"].as_str().ok_or_else(|| anyhow!("유튜브가 방송을 만들어 주지 않았습니다."))?.to_string();
+            // 예약해 둔 방송을 골랐으면 새로 만들지 않고 그 방송에 송출을 잇는다.
+            let (bid, title, mut note) = match &youtube.broadcast {
+                Some(existing) => {
+                    let found = youtube_upcoming(app)?
+                        .into_iter()
+                        .find(|b| &b.id == existing)
+                        .ok_or_else(|| anyhow!("고른 예약 방송을 유튜브에서 찾지 못했습니다. 목록을 다시 불러와 주세요."))?;
+                    let note = if found.auto_start {
+                        format!("예약해 둔 방송 '{}' 에 송출을 이었습니다. 송출을 시작하면 방송이 켜집니다.", found.title)
+                    } else {
+                        format!(
+                            "예약해 둔 방송 '{}' 에 송출을 이었습니다. 이 방송은 '자동 시작'이 꺼져 있어, 송출을 시작한 뒤 유튜브 스튜디오에서 방송 시작을 눌러야 합니다.",
+                            found.title
+                        )
+                    };
+                    // 제목을 비워 두면 예약할 때 정한 제목을 그대로 둔다.
+                    (found.id, title.to_string(), note)
+                }
+                None => {
+                    let title = if title.is_empty() { "HooK Live 방송" } else { title };
+                    let start = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    let made = api(
+                        app,
+                        id,
+                        "POST",
+                        &format!("{YOUTUBE_API}/liveBroadcasts?part=snippet,status,contentDetails"),
+                        Some(&youtube_broadcast_body(title, &start, youtube)),
+                    )?;
+                    let bid = made["id"].as_str().ok_or_else(|| anyhow!("유튜브가 방송을 만들어 주지 않았습니다."))?.to_string();
+                    let note = format!("유튜브에 {} 방송을 만들었습니다. 송출을 시작하면 방송이 켜집니다.", youtube.privacy_name());
+                    (bid, title.to_string(), note)
+                }
+            };
             api(
                 app,
                 id,
@@ -828,8 +948,8 @@ fn apply(app: &AppHandle, id: &str, title: &str, category: Option<&str>, layout:
                 &format!("{YOUTUBE_API}/liveBroadcasts/bind?part=id,contentDetails&id={}&streamId={}", http::enc(&bid), http::enc(&stream_id)),
                 None,
             )?;
-            let mut note = "유튜브에 공개 방송을 만들었습니다. 송출을 시작하면 방송이 켜집니다.".to_string();
-            if let Some(cat) = category {
+            // 카테고리는 영상 정보라 제목과 함께 보내야 한다. 제목을 모르면(예약 방송에 제목을 비워 둠) 건드리지 않는다.
+            if let Some(cat) = category.filter(|_| !title.is_empty()) {
                 let set = api(
                     app,
                     id,
@@ -884,6 +1004,7 @@ fn apply(app: &AppHandle, id: &str, title: &str, category: Option<&str>, layout:
                 key: sealed,
                 layout,
                 enabled: true,
+                platform: id.to_string(),
             }),
         }
         Ok(target_views(settings))
@@ -1022,12 +1143,20 @@ pub async fn platform_apply(
     title: Option<String>,
     category: Option<String>,
     layout: Option<Layout>,
+    youtube: Option<YoutubeOptions>,
 ) -> Reply<Applied> {
     blocking(move || {
-        apply(&app, &id, title.as_deref().unwrap_or_default(), category.as_deref(), layout.unwrap_or(Layout::Main))
+        let youtube = youtube.unwrap_or_default().cleaned();
+        apply(&app, &id, title.as_deref().unwrap_or_default(), category.as_deref(), layout.unwrap_or(Layout::Main), &youtube)
             .map_err(text)
     })
     .await
+}
+
+/// 유튜브에 예약해 둔 방송 목록. 방송을 새로 만드는 대신 이 가운데 하나를 고를 수 있다.
+#[tauri::command]
+pub async fn youtube_broadcasts(app: AppHandle) -> Reply<Vec<Upcoming>> {
+    blocking(move || youtube_upcoming(&app).map_err(text)).await
 }
 
 /// 플랫폼의 채팅 창을 따로 띄운다. 이 창의 페이지는 프로그램 명령을 부를 수 없다
@@ -1077,6 +1206,50 @@ pub async fn platform_viewers(app: AppHandle) -> Reply<HashMap<String, u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_options_default_to_old_behaviour() {
+        // 화면이 이 값을 보내지 않던 때와 같아야 한다: 공개, 아동용 아님, 새 방송.
+        let old: YoutubeOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, YoutubeOptions::default());
+        assert_eq!((old.privacy.as_str(), old.made_for_kids, old.latency.as_str(), &old.broadcast), ("public", false, "normal", &None));
+
+        let odd: YoutubeOptions =
+            serde_json::from_str(r#"{"privacy":"friends","latency":"fastest","made_for_kids":true,"broadcast":"  "}"#).unwrap();
+        let odd = odd.cleaned();
+        assert_eq!((odd.privacy.as_str(), odd.latency.as_str(), odd.made_for_kids, odd.broadcast), ("public", "normal", true, None));
+    }
+
+    #[test]
+    fn youtube_broadcast_body_follows_the_api() {
+        let options = YoutubeOptions { privacy: "unlisted".into(), made_for_kids: true, latency: "ultraLow".into(), broadcast: None };
+        let body = youtube_broadcast_body("제목", "2026-01-02T03:04:05Z", &options);
+        assert_eq!(body["snippet"]["title"], "제목");
+        assert_eq!(body["snippet"]["scheduledStartTime"], "2026-01-02T03:04:05Z");
+        assert_eq!(body["status"]["privacyStatus"], "unlisted");
+        assert_eq!(body["status"]["selfDeclaredMadeForKids"], true);
+        assert_eq!(body["contentDetails"]["latencyPreference"], "ultraLow");
+        assert_eq!(body["contentDetails"]["enableAutoStart"], true);
+        assert_eq!(body["contentDetails"]["enableAutoStop"], true);
+        assert_eq!(options.privacy_name(), "일부 공개");
+    }
+
+    #[test]
+    fn upcoming_broadcasts_are_read_from_the_list() {
+        let list = json!({ "items": [
+            { "id": "a1", "snippet": { "title": "토요일 방송", "scheduledStartTime": "2026-02-03T10:00:00Z" },
+              "status": { "privacyStatus": "private" }, "contentDetails": { "enableAutoStart": true } },
+            { "id": "b2", "snippet": {}, "status": {}, "contentDetails": {} },
+            { "snippet": { "title": "번호 없음" } },
+        ] });
+        let got = upcoming_of(&list);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], Upcoming {
+            id: "a1".into(), title: "토요일 방송".into(), scheduled: "2026-02-03T10:00:00Z".into(), privacy: "private".into(), auto_start: true,
+        });
+        assert_eq!((got[1].id.as_str(), got[1].title.as_str(), got[1].auto_start), ("b2", "", false));
+        assert!(upcoming_of(&json!({})).is_empty());
+    }
 
     #[test]
     fn slug_rejects_path_tricks() {

@@ -252,6 +252,41 @@ pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     (status >= 0).then_some(out)
 }
 
+/// 파일의 SHA-256. 큰 파일(설치 파일)도 조금씩 읽어서 센다.
+pub fn file_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+    };
+    // 미리 열려 있는 SHA-256 손잡이(BCRYPT_SHA256_ALG_HANDLE).
+    const SHA256: *mut c_void = 0x41 as *mut c_void;
+    let failed = || std::io::Error::other("SHA-256 을 세지 못했습니다.");
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hash: *mut c_void = ptr::null_mut();
+    if unsafe { BCryptCreateHash(SHA256, &mut hash, ptr::null_mut(), 0, ptr::null(), 0, 0) } < 0 {
+        return Err(failed());
+    }
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut out = [0u8; 32];
+    let result = loop {
+        match file.read(&mut buf) {
+            Ok(0) => break if unsafe { BCryptFinishHash(hash, out.as_mut_ptr(), 32, 0) } < 0 { Err(failed()) } else { Ok(out) },
+            Ok(n) => {
+                if unsafe { BCryptHashData(hash, buf.as_ptr(), n as u32, 0) } < 0 {
+                    break Err(failed());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    unsafe {
+        BCryptDestroyHash(hash);
+    }
+    result
+}
+
 /// 주소에 넣어도 되는 base64(채움 글자 없음).
 pub fn base64url(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

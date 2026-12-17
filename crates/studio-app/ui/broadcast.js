@@ -7,13 +7,19 @@ export function inspectBroadcast(snap, targets, prefs, signals) {
   const layouts = new Set();
   if (!enabled.length) errors.push("송출 대상을 한 곳 이상 켜 주세요.");
   for (const t of enabled) {
-    let host = "";
-    try {
-      const url = new URL(t.server);
-      if (!["rtmp:", "rtmps:"].includes(url.protocol) || !url.hostname) throw new Error();
-      host = url.hostname;
-    } catch { errors.push(t.name + "의 서버 주소를 확인하세요."); }
-    if (!t.has_key) errors.push(t.name + "에 스트림 키가 없습니다.");
+    let host = "Streamlabs에서 확인";
+    if (!t.streamlabs) {
+      try {
+        const url = new URL(t.server);
+        if (!["rtmp:", "rtmps:", "srt:", "rist:", "http:", "https:"].includes(url.protocol) || !url.hostname) throw new Error();
+        host = url.hostname;
+      } catch {
+        host = "";
+        errors.push(t.name + "의 서버 주소를 확인하세요.");
+      }
+    }
+    // 키가 꼭 있어야 하는 것은 RTMP 뿐이다. SRT·RIST·WHIP 은 받는 쪽에 따라 비워도 된다.
+    if (!t.streamlabs && t.needs_key !== false && !t.has_key) errors.push(t.name + "에 스트림 키가 없습니다.");
     const vertical = t.layout === "vertical";
     const video = vertical ? snap.vertical : snap.video;
     if (!video) errors.push(t.name + "에 필요한 세로 화면이 꺼져 있습니다.");
@@ -57,6 +63,15 @@ export function outputStatus(snap, targets) {
   if (snap.live.some(l => l.state === "reconnecting")) return "다시 연결 중";
   // 송출 지연을 걸어 두면 그 시간만큼 기다린 뒤에 실제로 나간다.
   if (snap.live.some(l => l.state === "waiting")) return "송출 지연 대기 중";
+  if (streamlabsOutput(snap)) return "Streamlabs 송출 중";
   if (snap.live.length < targets.filter(t => t.enabled).length) return "일부 연결 실패";
   return "송출 중";
+}
+// 사용자가 켜 둔 수동 대상이 있으면 기본 송출 버튼의 동작을 바꾸지 않는다.
+export function offerTikTok(available, targets) {
+  return !!available && !targets.some(t => t.enabled);
+}
+
+export function streamlabsOutput(snap) {
+  return snap.live?.find(l => l.id === "streamlabs-session");
 }

@@ -23,7 +23,7 @@ pub fn pack(combo: &str) -> u32 {
     }
 }
 
-fn held(packed: u32) -> bool {
+pub(crate) fn held(packed: u32) -> bool {
     let vk = packed & 0xFFFF;
     vk != 0
         && win::key_down(vk)
@@ -41,6 +41,8 @@ pub fn emit_foreground(app: &AppHandle) -> Option<(String, String)> {
 pub fn spawn(app: AppHandle) {
     std::thread::spawn(move || {
         let mut talking = false;
+        // 소스마다 따로 건 눌러서 말하기·눌러서 음소거 키.
+        let mut holds = crate::mixer_more::HoldWatch::default();
         let mut last: Option<(String, String)> = None;
         let mut tick = 0u32;
         loop {
@@ -56,6 +58,7 @@ pub fn spawn(app: AppHandle) {
                     let _ = app.emit("engine-changed", ());
                 }
             }
+            holds.tick(&app, &state);
             tick = tick.wrapping_add(1);
             if tick % 16 != 0 {
                 continue;

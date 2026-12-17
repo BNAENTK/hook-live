@@ -54,6 +54,8 @@
         <button class="mini" type="button" id="tb-safe" data-icon="safe" aria-pressed="false" title="안전 영역 선 보이기 / 숨기기" aria-label="안전 영역 선"></button>
         <button class="mini" type="button" id="tb-shot" data-icon="camera" title="스크린샷 찍기" aria-label="스크린샷 찍기"></button>
         <button class="mini" type="button" id="tb-projector" data-icon="monitor" title="프로젝터 (다른 모니터·창에 띄우기)" aria-label="프로젝터"></button>
+        <!-- OBS 의 '독' 메뉴 자리. 플러그인이 독을 맡겼을 때만 나온다. -->
+        <button class="mini" type="button" id="docks-pick" title="플러그인 독 보이기·숨기기" hidden>독</button>
       </div>
       <div class="chips">
         <span class="chip" id="chip-video">–</span>
@@ -113,11 +115,16 @@
                 <option value="main">기본 화면</option><option value="vertical">세로 화면</option><option value="both">가로+세로</option>
               </select>
             </div>
+            <!-- 녹화 중에만 보이는 일시 정지·나누기·챕터 단추. output-more.js 가 채운다. -->
+            <div class="record-more" id="rec-more" hidden></div>
             <div class="clip-row">
               <button class="btn" id="btn-replay" type="button" aria-pressed="false" title="기본 화면의 최근 영상을 메모리에 보관합니다">다시보기 켜기</button>
               <button class="btn" id="btn-clip" type="button" disabled>클립 저장</button>
             </div>
-            <button class="btn" id="btn-camera" type="button" aria-pressed="false" title="다른 앱에서 OBS Virtual Camera를 선택하세요. 기본 출력 영상만 전송합니다.">가상 카메라 시작</button>
+            <div class="clip-row">
+              <button class="btn" id="btn-camera" type="button" aria-pressed="false" title="다른 앱에서 OBS Virtual Camera를 선택하세요.">가상 카메라 시작</button>
+              <button class="btn" id="btn-camera-out" type="button" title="가상 카메라로 내보낼 것: 출력 화면, 미리보기, 장면 하나, 소스 하나">출력 화면</button>
+            </div>
           </div>
           <p class="hint timer-line" id="timer-line" role="status" hidden></p>
           <p class="msg" id="msg" role="status" aria-live="polite"></p>
@@ -126,20 +133,30 @@
         <section class="panel" id="channels">
           <div class="panel-head">
             <h2>송출 대상</h2>
-            <button class="mini" id="btn-add-target" type="button" title="송출 대상 추가">＋</button>
+            <button class="mini" id="btn-add-target" type="button" title="서버 주소와 스트림 키를 직접 넣어 추가">＋</button>
           </div>
+          <div class="chan-bar" id="channel-bar" aria-label="플랫폼 연결"></div>
           <ul class="list" id="targets"></ul>
-          <p class="hint" id="targets-empty">송출 대상이 없습니다. ＋ 를 눌러 서버 주소와 스트림 키를 넣거나, 왼쪽 '연동'에서 계정을 이어 주세요.</p>
+          <p class="hint" id="targets-empty">송출 대상이 없습니다. 위에서 방송할 플랫폼을 눌러 연결하세요. 목록에 없는 곳은 ＋ 로 서버 주소와 스트림 키를 직접 넣습니다.</p>
         </section>
 
         <section class="panel">
-          <h2>장면 전환</h2>
-          <div class="row">
-            <select id="transition-kind" aria-label="전환 효과"></select>
-            <input id="transition-ms" type="number" min="0" max="5000" step="50" aria-label="전환 시간(ms)">
-            <span class="unit">ms</span>
-            <button class="mini" id="transition-props" type="button" title="고른 전환 효과의 세부 설정 (스팅어는 여기서 영상 파일을 고릅니다)">설정</button>
+          <div class="panel-head">
+            <h2>장면 전환</h2>
+            <div class="tools">
+              <button class="mini" id="transition-add" type="button" title="전환 추가 (스팅어, 밀기 등을 이름 붙여 만듭니다)">＋</button>
+              <button class="mini" id="transition-rename" type="button" title="고른 전환의 이름 바꾸기">✎</button>
+              <button class="mini" id="transition-remove" type="button" title="고른 전환 삭제">－</button>
+            </div>
           </div>
+          <div class="row">
+            <select id="transition-kind" aria-label="전환"></select>
+            <input id="transition-ms" type="number" min="0" max="20000" step="50" aria-label="전환 시간(ms)">
+            <span class="unit">ms</span>
+            <button class="mini" id="transition-props" type="button" title="고른 전환의 세부 설정 (스팅어는 여기서 영상 파일을 고릅니다)">설정</button>
+          </div>
+          <!-- 스튜디오 모드일 때만 보인다: T 바와 빠른 전환(transitions.js 가 채운다). -->
+          <div id="studio-tools" hidden></div>
         </section>
 
         <section class="panel">
@@ -157,6 +174,8 @@
         <header class="panel-head">
           <h2 id="drawer-title"></h2>
           <div class="tools">
+            <button class="mini" id="drawer-interact" type="button" title="상호작용: 따로 뜨는 창에서 이 소스 안의 단추를 누르고 글을 칩니다" hidden>상호작용</button>
+            <button class="mini" id="drawer-view" type="button" title="이 소스만 따로 뜨는 창에 띄우기" hidden>띄우기</button>
             <button class="mini" id="drawer-rename" type="button" title="이름 바꾸기">✎</button>
             <button class="mini" id="drawer-close" type="button" title="닫기">✕</button>
           </div>
@@ -167,6 +186,7 @@
         </div>
         <div class="drawer-body scroll" id="drawer-body"></div>
       </aside>
+
     </div>
 
     <footer class="dock">
@@ -245,7 +265,11 @@
         <button type="button" data-sec="record">녹화</button>
         <button type="button" data-sec="keys">소리·단축키</button>
         <button type="button" data-sec="auto">자동화</button>
+        <button type="button" data-sec="general">일반</button>
+        <button type="button" data-sec="access">접근성</button>
         <button type="button" data-sec="library">장면 묶음·프로필</button>
+        <button type="button" data-sec="compat">플러그인·스크립트</button>
+        <button type="button" data-sec="tools">도구·기록</button>
         <button type="button" data-sec="about">정보</button>
       </nav>
 
@@ -259,6 +283,8 @@
             <label class="field"><span>초당 장수(fps)</span>
               <select id="set-fps"></select></label>
           </div>
+          <!-- 캔버스·출력 크기, fps, 색 형식, 렌더러. output-more.js 가 채운다. -->
+          <div id="om-video"></div>
           <label class="check"><input id="set-vertical" type="checkbox"> 세로 화면(9:16)도 함께 출력</label>
           <p class="hint">크기나 fps 를 바꾸려면 녹화와 송출을 먼저 멈춰야 합니다.</p>
         </section>
@@ -288,6 +314,8 @@
             <label class="field"><span>송출에 쓸 소리 트랙</span>
               <select id="set-stream-track"></select></label>
           </div>
+          <!-- 인코더 세부 설정, 세로 화면 인코더, 소리 인코더, 출력 크기 직접 입력. output-more.js 가 채운다. -->
+          <div id="om-stream"></div>
           <label class="check" id="f-hw"><input id="set-hw" type="checkbox"> 인코더가 '자동'일 때 그래픽 카드 인코더를 먼저 쓰기</label>
           <p class="hint">방송 플랫폼은 대부분 고정 비트레이트(CBR)와 키프레임 간격 2초를 권합니다. 품질 고정(CQP)은 비트레이트가 들쭉날쭉해 송출보다 녹화에 어울립니다.</p>
         </section>
@@ -297,6 +325,8 @@
             <input id="set-stream-delay" type="number" min="0" max="1800" step="1"></label>
           <p class="hint">시청자에게 정한 시간만큼 늦게 내보냅니다. 송출을 시작하면 그 시간 동안 '대기'로 보이다가 나갑니다.</p>
         </section>
+        <!-- 네트워크와 트위치 다시보기 트랙. output-more.js 가 채운다. -->
+        <section class="panel" data-sec="stream" id="om-network" hidden></section>
 
         <!-- 녹화 -->
         <section class="panel" data-sec="record" hidden>
@@ -313,6 +343,8 @@
             <label class="field"><span>파일 나누기 (분, 0 = 안 나눔)</span>
               <input id="set-rec-split" type="number" min="0" max="1440" step="1"></label>
           </div>
+          <!-- 녹화 종류, 나누기 방식, 파일 이름 형식, muxer 설정. output-more.js 가 채운다. -->
+          <div id="om-rec-file"></div>
           <label class="check" id="f-rec-remux"><input id="set-rec-remux" type="checkbox"> mkv 녹화가 끝나면 mp4 로도 만들기</label>
           <p class="hint">mkv 는 녹화 중에 프로그램이 꺼져도 파일이 살아남습니다. mp4 가 필요하면 mkv 로 녹화하고 자동 변환을 켜 두세요.</p>
         </section>
@@ -332,6 +364,8 @@
             <label class="field"><span>출력 크기</span>
               <select id="set-rec-height"></select></label>
           </div>
+          <!-- 인코더 세부 설정, 소리 인코더, 출력 크기 직접 입력. output-more.js 가 채운다. -->
+          <div id="om-rec-enc"></div>
           <div class="field"><span>녹음할 소리 트랙</span>
             <div class="tracks" id="set-rec-tracks"></div></div>
           <p class="hint">소스마다 어느 트랙으로 내보낼지는 방송 화면 믹서의 ⚙ 에서 고릅니다. 트랙을 나눠 녹음하면 편집할 때 마이크와 게임 소리를 따로 다룰 수 있습니다.</p>
@@ -340,8 +374,12 @@
           <h2>다시보기</h2>
           <label class="field"><span>다시보기 길이 (초)</span>
             <input id="set-replay" type="number" min="5" max="120" step="1"></label>
-          <p class="hint">기본 화면의 최근 5~120초를 최대 256MB까지 보관합니다. 클립은 녹화 폴더에 MKV로 저장합니다. 변경한 값은 다음에 다시보기를 켤 때 적용됩니다.</p>
+          <!-- 다시보기 파일의 앞말·뒷말과 메모리 한도. output-more.js 가 채운다. -->
+          <div id="om-replay"></div>
+          <p class="hint">기본 화면의 최근 5~120초를 메모리 한도까지 보관합니다. 클립은 녹화 폴더에 MKV로 저장합니다. 변경한 값은 다음에 다시보기를 켤 때 적용됩니다.</p>
         </section>
+        <!-- 사용자 지정 FFmpeg 출력. 녹화 종류에서 골랐을 때만 보인다. output-more.js 가 채운다. -->
+        <section class="panel om-off" data-sec="record" id="om-ffmpeg" hidden></section>
         <section class="panel" data-sec="record" hidden>
           <h2>녹화 파일 바꾸기</h2>
           <p class="hint row-gap">이미 녹화한 mkv·flv·mov 파일을 화질 그대로 mp4 로 바꿉니다. 바로 실행되며 '설정 저장'과는 상관없습니다.</p>
@@ -350,6 +388,13 @@
         </section>
 
         <!-- 소리·단축키 -->
+        <!-- 샘플레이트, 채널, 더킹, 소리 트랙의 비트레이트와 이름. '설정 저장'으로 저장한다. output-more.js 가 채운다. -->
+        <section class="panel" data-sec="keys" id="om-audio" hidden></section>
+        <!-- 듣기 장치와 미터: 고르는 대로 바로 저장한다(studio-settings.js). -->
+        <section class="panel" data-sec="keys" hidden>
+          <h2>듣기 장치·미터</h2>
+          <div id="studio-audio-slot"></div>
+        </section>
         <section class="panel" data-sec="keys" hidden>
           <h2>눌러서 말하기</h2>
           <div class="hotkeys">
@@ -360,7 +405,13 @@
         </section>
         <section class="panel" data-sec="keys" hidden>
           <h2>단축키</h2>
-          <p class="hint">칸을 누른 뒤 원하는 키 조합을 누릅니다. Esc 를 누르면 비웁니다. 다른 프로그램을 쓰는 중에도 동작합니다.</p>
+          <p class="hint">칸을 누른 뒤 원하는 키 조합을 누릅니다. Esc 를 누르면 비웁니다. ＋ 로 한 동작에 키를 여러 개 걸 수 있습니다. 시작·중지처럼 짝인 동작에 같은 키를 주면 누를 때마다 번갈아 합니다. 단축키로 하는 일은 확인 창 없이 바로 됩니다.</p>
+          <label class="field"><span>단축키를 받는 때</span>
+            <select id="gen-hotkey-focus">
+              <option value="never">늘 받기 (다른 프로그램을 쓰는 중에도)</option>
+              <option value="in_focus">이 프로그램이 앞에 있을 때는 끄기</option>
+              <option value="out_of_focus">이 프로그램이 앞에 없을 때는 끄기</option>
+            </select></label>
           <div class="hotkeys" id="hotkeys"></div>
         </section>
 
@@ -376,7 +427,116 @@
         </section>
         <section class="panel" data-sec="auto" hidden>
           <h2>프로그램 동작</h2>
+          <label class="check"><input id="set-tray-icon" type="checkbox"> 트레이(시계 옆)에 아이콘 두기</label>
+          <p class="hint">아이콘을 누르면 창을 숨기거나 꺼내고, 오른쪽 단추로 방송·녹화를 시작하고 끝냅니다. 플러그인의 알림도 이 아이콘에서 뜹니다.</p>
           <label class="check"><input id="set-tray" type="checkbox"> 창을 최소화하면 트레이(시계 옆)로 숨기기</label>
+        </section>
+
+        <!-- 일반 (프로필과 상관없이 하나다. general.js) -->
+        <section class="panel" data-sec="general" hidden>
+          <h2>확인 창</h2>
+          <label class="check"><input id="gen-confirm-start" type="checkbox"> 송출을 시작하기 전에 '송출 전 확인' 보이기</label>
+          <label class="check"><input id="gen-confirm-stop" type="checkbox"> 송출을 중지하기 전에 묻기</label>
+          <label class="check"><input id="gen-confirm-rec-stop" type="checkbox"> 녹화를 중지하기 전에 묻기</label>
+          <p class="hint">단추를 누를 때만 묻습니다. 단축키와 실행 인자로 할 때는 묻지 않습니다. 송출할 수 없는 문제가 있으면 이 설정과 상관없이 알려 줍니다.</p>
+        </section>
+        <section class="panel" data-sec="general" hidden>
+          <h2>출력</h2>
+          <label class="check"><input id="gen-rec-with-stream" type="checkbox"> 송출을 시작하면 녹화도 같이 시작</label>
+          <label class="check"><input id="gen-rec-keep" type="checkbox"> 송출이 멈춰도 녹화는 계속하기</label>
+          <label class="check"><input id="gen-replay-with-stream" type="checkbox"> 송출을 시작하면 다시보기 버퍼도 같이 켜기</label>
+          <label class="check"><input id="gen-replay-keep" type="checkbox"> 송출이 멈춰도 다시보기 버퍼는 켜 두기</label>
+          <p class="hint">'계속하기'를 끄면, 위 설정으로 같이 시작한 녹화·다시보기는 송출이 멈출 때 함께 멈춥니다.</p>
+        </section>
+        <!-- 미리보기에서 소스를 끌 때의 붙기와 간격 표시: 고르는 대로 바로 저장한다(view.js). -->
+        <section class="panel" data-sec="general" hidden>
+          <h2>소스 붙이기</h2>
+          <div id="edit-prefs-slot"></div>
+        </section>
+        <!-- 스튜디오 모드, 멀티뷰·프로젝터, 가상 카메라: 고르는 대로 바로 저장한다(studio-settings.js). -->
+        <section class="panel" data-sec="general" hidden>
+          <h2>스튜디오 모드</h2>
+          <div id="studio-mode-slot"></div>
+        </section>
+        <section class="panel" data-sec="general" hidden>
+          <h2>멀티뷰·프로젝터</h2>
+          <div id="studio-projector-slot"></div>
+        </section>
+        <section class="panel" data-sec="general" hidden>
+          <h2>가상 카메라</h2>
+          <div id="studio-camera-slot"></div>
+        </section>
+        <section class="panel" data-sec="general" hidden>
+          <h2>켜고 끌 때</h2>
+          <label class="check"><input id="gen-start-hidden" type="checkbox"> 켤 때 창을 트레이(시계 옆)로 숨긴 채 시작</label>
+          <label class="check"><input id="gen-warn-exit" type="checkbox"> 송출·녹화 중에 끄려 하면 경고하기</label>
+        </section>
+        <section class="panel" data-sec="general" hidden>
+          <h2>고급</h2>
+          <label class="field"><span>프로세스 우선순위</span>
+            <select id="gen-priority">
+              <option value="high">높음</option>
+              <option value="above_normal">보통 위</option>
+              <option value="normal">보통</option>
+              <option value="below_normal">보통 아래</option>
+              <option value="idle">유휴</option>
+            </select></label>
+          <p class="hint row-gap">게임과 같이 돌릴 때 방송이 끊기면 '보통 위'나 '높음'으로 올려 보세요. 바로 먹습니다.</p>
+          <label class="check"><input id="gen-hwaccel" type="checkbox"> 웹 페이지 소스를 그래픽 카드로 그리기 (하드웨어 가속)</label>
+          <p class="hint" id="gen-hwaccel-note">프로그램을 다시 켠 뒤부터 먹습니다.</p>
+        </section>
+
+        <!-- 접근성 -->
+        <section class="panel" data-sec="access" hidden>
+          <h2>색</h2>
+          <p class="hint row-gap">믹서의 소리 막대와 미리보기의 테두리 색을 바꿉니다. 초록·빨강을 가려 보기 어려우면 '색각 이상용'을 고르세요.</p>
+          <label class="field"><span>색 묶음</span>
+            <select id="acc-preset">
+              <option value="default">기본</option>
+              <option value="obs">OBS 기본 색</option>
+              <option value="colorblind">색각 이상용 (OBS 의 대체 색)</option>
+              <option value="custom">직접 고르기</option>
+            </select></label>
+          <div class="acc-colors" id="acc-colors">
+            <label><input id="acc-meter-green" type="color"> 소리 막대 · 보통</label>
+            <label><input id="acc-meter-yellow" type="color"> 소리 막대 · 주의</label>
+            <label><input id="acc-meter-red" type="color"> 소리 막대 · 넘침</label>
+            <label><input id="acc-select" type="color"> 고른 항목 테두리</label>
+            <label><input id="acc-crop" type="color"> 자른 쪽 테두리</label>
+            <label><input id="acc-hover" type="color"> 마우스를 올린 항목 테두리</label>
+          </div>
+          <div class="meter acc-sample" aria-hidden="true"><i></i></div>
+        </section>
+
+        <!-- 도구·기록 -->
+        <!-- 자동 구성 마법사. output-more.js 가 채운다. -->
+        <section class="panel" data-sec="tools" id="om-auto" hidden></section>
+        <section class="panel" data-sec="tools" hidden>
+          <h2>기록</h2>
+          <p class="hint row-gap">문제가 생겼을 때 무슨 일이 있었는지 볼 수 있습니다. 기록은 이 PC 에만 있고 어디로도 보내지 않습니다. 도움을 청할 때는 '클립보드에 복사'로 붙여 넣으세요.</p>
+          <div class="row row-gap">
+            <button class="btn" id="log-current" type="button">지금 기록 보기</button>
+            <button class="btn" id="log-past" type="button">지난 기록 보기</button>
+            <button class="btn" id="log-crash" type="button">충돌 기록 보기</button>
+            <button class="btn" id="log-folder" type="button">기록 폴더 열기</button>
+          </div>
+        </section>
+        <section class="panel" data-sec="tools" hidden>
+          <h2>폴더 열기</h2>
+          <div class="row">
+            <button class="btn" id="folder-settings" type="button">설정 폴더</button>
+            <button class="btn" id="folder-logs" type="button">기록 폴더</button>
+            <button class="btn" id="folder-plugins" type="button">플러그인 폴더</button>
+          </div>
+        </section>
+        <section class="panel" data-sec="tools" hidden>
+          <h2>안전 모드</h2>
+          <p class="hint row-gap" id="safe-state">따로 넣은 플러그인, 스크립트, 원격 조종(WebSocket) 없이 켭니다. 플러그인 때문에 프로그램이 죽거나 멈추는지 가려낼 때 씁니다.</p>
+          <div class="row">
+            <button class="btn" id="safe-restart" type="button">안전 모드로 다시 시작</button>
+            <button class="btn" id="normal-restart" type="button" hidden>평소대로 다시 시작</button>
+          </div>
+          <p class="msg" id="tools-msg" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 장면 묶음·프로필 -->
@@ -403,17 +563,58 @@
           <p class="hint row-gap">이 설정 화면의 값(영상, 인코더, 단축키 등)을 통째로 담은 묶음입니다. 여기서 고르면 바로 바뀝니다.</p>
           <label class="field"><span>지금 쓰는 프로필</span>
             <select id="profile-select"></select></label>
-          <div class="row">
-            <button class="btn" id="profile-new" type="button">지금 설정으로 새로 만들기</button>
-            <button class="btn btn-danger" id="profile-remove" type="button">다른 프로필 지우기</button>
+          <div class="row row-gap">
+            <button class="btn" id="profile-create" type="button">새로 만들기</button>
+            <button class="btn" id="profile-new" type="button">복제</button>
+            <button class="btn" id="profile-rename" type="button">이름 바꾸기</button>
+            <button class="btn btn-danger" id="profile-remove" type="button">삭제</button>
           </div>
+          <div class="sep"></div>
+          <div class="row">
+            <button class="btn" id="profile-export" type="button">폴더로 내보내기</button>
+            <button class="btn" id="profile-import" type="button">폴더에서 가져오기</button>
+          </div>
+        </section>
+
+        <!-- 플러그인·스크립트 -->
+        <section class="panel" data-sec="compat" hidden>
+          <h2>OBS 플러그인</h2>
+          <p class="hint row-gap">OBS 용 플러그인을 넣어 쓸 수 있습니다. 플러그인 폴더에 OBS 와 같은 모양(<code>플러그인 이름\bin\64bit\*.dll</code>, <code>플러그인 이름\data</code>)으로 넣고 프로그램을 다시 켜세요. 플러그인이 더하는 소스·필터·전환은 각 추가 목록에 나타납니다. OBS 의 '도구' 메뉴 항목과 독은 아래에서 엽니다. OBS 에 딸려 오는 WebSocket 원격 조종(obs-websocket), VST 필터, 자동 장면 전환기, 출력 타이머, 자막도 들어 있습니다.</p>
+          <p class="msg is-error" id="compat-qt" hidden>OBS 화면 부품(Qt)을 띄우지 못해 창을 여는 플러그인은 불러오지 못했습니다. 프로그램을 다시 설치해 보세요.</p>
+          <div class="row row-gap">
+            <button class="btn" id="compat-open" type="button">플러그인 폴더 열기</button>
+            <label class="check"><input id="compat-obs" type="checkbox"> OBS 에 설치해 둔 플러그인도 불러오기</label>
+          </div>
+          <ul class="compat-list" id="compat-plugins"></ul>
+          <p class="hint" id="compat-plugins-empty">따로 넣은 플러그인이 없습니다.</p>
+          <div class="row row-gap" id="compat-tools" hidden></div>
+          <div id="compat-docks" hidden>
+            <p class="hint">플러그인 독: OBS 처럼 창의 왼쪽·오른쪽·위·아래 어디에나 붙이거나 따로 띄웁니다. 독의 제목을 끌어서 옮기고, 다른 독 위에 놓으면 탭으로 겹칩니다. 배치는 다음에 켤 때 그대로 돌아옵니다.</p>
+            <ul class="compat-list" id="compat-dock-list"></ul>
+          </div>
+        </section>
+        <section class="panel" data-sec="compat" hidden>
+          <h2>OBS 스크립트</h2>
+          <p class="hint row-gap">OBS 의 '도구 › 스크립트'에서 쓰던 Lua·Python 스크립트를 넣습니다. 넣은 스크립트는 프로그램을 켤 때마다 다시 올라옵니다.</p>
+          <div class="row row-gap">
+            <button class="btn" id="compat-script-add" type="button">스크립트 넣기</button>
+          </div>
+          <ul class="compat-list" id="compat-scripts"></ul>
+          <p class="hint" id="compat-scripts-empty">넣은 스크립트가 없습니다.</p>
+          <label class="field"><span>Python 설치 폴더 (Python 스크립트를 쓸 때만. python3xx.dll 이 있는 폴더, 3.12 이하)</span>
+            <input id="compat-python" type="text" spellcheck="false" readonly placeholder="정하지 않음"></label>
+          <div class="row">
+            <button class="btn" id="compat-python-pick" type="button">폴더 고르기</button>
+            <span class="hint" id="compat-python-state"></span>
+          </div>
+          <p class="msg" id="compat-msg" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 정보 -->
         <section class="panel" data-sec="about" hidden>
           <h2>정보</h2>
           <p class="hint row-gap" id="about"></p>
-          <label class="check"><input id="set-update" type="checkbox"> 프로그램을 켤 때 새 버전이 있는지 확인하기</label>
+          <label class="check"><input id="set-update" type="checkbox"> 새 버전이 나오면 알려 주기 (켤 때와 30분마다 확인합니다. 저절로 받거나 다시 켜지 않습니다.)</label>
           <button class="btn" id="update-run" type="button">새 버전 확인</button>
           <p class="msg" id="update-msg" role="status" aria-live="polite"></p>
         </section>
