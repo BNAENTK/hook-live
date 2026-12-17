@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::raw::{cs, enum_ids, obs, st, Data};
 use crate::Layout;
@@ -29,9 +29,14 @@ const HARDWARE: [&str; 3] = ["obs_nvenc_h264_tex", "h264_texture_amf", "obs_qsv1
 
 /// libobs 가 출력에 보내는 신호를 받아 적는 곳. 콜백은 다른 스레드에서 온다.
 struct Watch {
+    saved: AtomicBool,
     started: AtomicBool,
     stopped: AtomicBool,
     code: AtomicI64,
+}
+
+unsafe extern "C" fn on_saved(data: *mut c_void, _cd: *mut obs::calldata_t) {
+    (*(data as *const Watch)).saved.store(true, Ordering::Release);
 }
 
 unsafe extern "C" fn on_start(data: *mut c_void, _cd: *mut obs::calldata_t) {
@@ -51,31 +56,135 @@ unsafe extern "C" fn on_stop(data: *mut c_void, cd: *mut obs::calldata_t) {
     watch.stopped.store(true, Ordering::SeqCst);
 }
 
-/// 영상·소리 인코더 한 벌.
+/// 영상 인코더 고르기. `Auto` 는 그래픽 카드 인코더가 있으면 그것을, 없으면 x264 를 쓴다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderChoice {
+    #[default]
+    Auto,
+    X264,
+    Nvenc,
+    Amf,
+    Qsv,
+}
+
+impl EncoderChoice {
+    fn id(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::X264 => Some(X264),
+            Self::Nvenc => Some(HARDWARE[0]),
+            Self::Amf => Some(HARDWARE[1]),
+            Self::Qsv => Some(HARDWARE[2]),
+        }
+    }
+}
+
+/// 비트레이트를 정하는 방식: 고정(CBR), 가변(VBR), 품질 고정(CQP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RateControl {
+    #[default]
+    Cbr,
+    Vbr,
+    Cqp,
+}
+
+/// 인코딩 속도와 화질 사이의 선택.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Speed {
+    Fast,
+    #[default]
+    Balanced,
+    Quality,
+}
+
+/// 이 PC 에서 고를 수 있는 영상 인코더: (설정에 적는 이름, 보여 줄 이름).
+pub fn encoder_choices() -> Vec<(&'static str, &'static str)> {
+    let registered = enum_ids(obs::obs_enum_encoder_types);
+    let has = |id: &str| registered.iter().any(|r| r == id);
+    let mut out = vec![("auto", "자동 (그래픽 카드 우선)"), ("x264", "x264 (CPU)")];
+    if has(HARDWARE[0]) {
+        out.push(("nvenc", "NVIDIA NVENC"));
+    }
+    if has(HARDWARE[1]) {
+        out.push(("amf", "AMD AMF"));
+    }
+    if has(HARDWARE[2]) {
+        out.push(("qsv", "Intel Quick Sync"));
+    }
+    out
+}
+
+/// 영상 인코더 하나와 소리 인코더(트랙마다 하나).
 struct Encoders {
     video: *mut obs::obs_encoder_t,
-    audio: *mut obs::obs_encoder_t,
+    audio: Vec<*mut obs::obs_encoder_t>,
     video_id: String,
 }
 
 impl Encoders {
     /// `video` 는 이 인코더가 압축할 화면(주 화면 또는 세로 캔버스).
+    /// `multi` 면 켜 둔 소리 트랙마다 인코더를 만들고, 아니면 가장 앞 트랙 하나만 쓴다.
     fn create(
         tag: &str,
         video_id: &str,
+        settings: &EncodeSettings,
         video_kbps: u32,
-        audio_kbps: u32,
         video: *mut obs::video_t,
+        multi: bool,
     ) -> anyhow::Result<Self> {
         let vs = Data::new();
-        vs.set_str("rate_control", "CBR");
+        let cqp = settings.cqp.clamp(1, 51) as i64;
         vs.set_int("bitrate", video_kbps as i64);
-        vs.set_int("keyint_sec", 2);
-        if video_id == X264 {
-            vs.set_str("preset", "veryfast");
+        match (settings.rate, video_id == X264) {
+            (RateControl::Cbr, _) => vs.set_str("rate_control", "CBR"),
+            (RateControl::Vbr, _) => {
+                vs.set_str("rate_control", "VBR");
+                vs.set_int("max_bitrate", video_kbps as i64 * 3 / 2);
+            }
+            // x264 는 같은 뜻의 방식을 CRF 라고 부른다.
+            (RateControl::Cqp, true) => {
+                vs.set_str("rate_control", "CRF");
+                vs.set_int("crf", cqp);
+            }
+            (RateControl::Cqp, false) => {
+                vs.set_str("rate_control", "CQP");
+                for key in ["cqp", "qpi", "qpp", "qpb"] {
+                    vs.set_int(key, cqp);
+                }
+            }
+        }
+        vs.set_int("keyint_sec", settings.keyint_sec.clamp(1, 10) as i64);
+        let (key, value) = match (video_id, settings.speed) {
+            (X264, Speed::Fast) => ("preset", "superfast"),
+            (X264, Speed::Balanced) => ("preset", "veryfast"),
+            (X264, Speed::Quality) => ("preset", "medium"),
+            ("h264_texture_amf", Speed::Fast) => ("preset", "speed"),
+            ("h264_texture_amf", Speed::Balanced) => ("preset", "balanced"),
+            ("h264_texture_amf", Speed::Quality) => ("preset", "quality"),
+            ("obs_qsv11_v2", Speed::Fast) => ("target_usage", "TU7"),
+            ("obs_qsv11_v2", Speed::Balanced) => ("target_usage", "TU4"),
+            ("obs_qsv11_v2", Speed::Quality) => ("target_usage", "TU1"),
+            (_, Speed::Fast) => ("preset2", "p3"),
+            (_, Speed::Balanced) => ("preset2", "p5"),
+            (_, Speed::Quality) => ("preset2", "p6"),
+        };
+        vs.set_str(key, value);
+
+        let mask = settings.tracks & 0b11_1111;
+        let mut tracks: Vec<usize> = (0..obs::MAX_AUDIO_MIXES as usize)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .collect();
+        if tracks.is_empty() {
+            tracks.push(0);
+        }
+        if !multi {
+            tracks.truncate(1);
         }
         let as_ = Data::new();
-        as_.set_int("bitrate", audio_kbps as i64);
+        as_.set_int("bitrate", settings.audio_kbps as i64);
         unsafe {
             let v = obs::obs_video_encoder_create(
                 cs(video_id).as_ptr(),
@@ -86,24 +195,36 @@ impl Encoders {
             if v.is_null() {
                 bail!("영상 인코더({video_id})를 만들지 못했습니다.");
             }
-            let a = obs::obs_audio_encoder_create(
-                c"ffmpeg_aac".as_ptr(),
-                cs(&format!("{tag}-audio")).as_ptr(),
-                as_.as_ptr(),
-                0,
-                ptr::null_mut(),
-            );
-            if a.is_null() {
-                obs::obs_encoder_release(v);
-                bail!("소리 인코더를 만들지 못했습니다.");
+            // 여기서부터는 `made` 를 내려놓으면 인코더가 함께 풀린다.
+            let mut made = Self {
+                video: v,
+                audio: Vec::new(),
+                video_id: video_id.to_string(),
+            };
+            for track in tracks {
+                let a = obs::obs_audio_encoder_create(
+                    c"ffmpeg_aac".as_ptr(),
+                    cs(&format!("{tag}-audio{}", track + 1)).as_ptr(),
+                    as_.as_ptr(),
+                    track,
+                    ptr::null_mut(),
+                );
+                if a.is_null() {
+                    bail!("소리 인코더를 만들지 못했습니다.");
+                }
+                obs::obs_encoder_set_audio(a, obs::obs_get_audio());
+                made.audio.push(a);
             }
             obs::obs_encoder_set_video(v, video);
-            obs::obs_encoder_set_audio(a, obs::obs_get_audio());
-            Ok(Self {
-                video: v,
-                audio: a,
-                video_id: video_id.to_string(),
-            })
+            // 출력 크기 줄이기: 화면 비율은 그대로 두고 높이에 맞춘다. 키우지는 않는다.
+            let (bw, bh) = (obs::video_output_get_width(video), obs::video_output_get_height(video));
+            if settings.height >= 144 && settings.height < bh && bh > 0 {
+                let width = (bw as u64 * settings.height as u64 / bh as u64) as u32 / 2 * 2;
+                let height = settings.height / 2 * 2;
+                obs::obs_encoder_set_scaled_size(v, width.max(2), height.max(2));
+                obs::obs_encoder_set_gpu_scale_type(v, obs::obs_scale_type_OBS_SCALE_BICUBIC);
+            }
+            Ok(made)
         }
     }
 }
@@ -112,7 +233,9 @@ impl Drop for Encoders {
     fn drop(&mut self) {
         unsafe {
             obs::obs_encoder_release(self.video);
-            obs::obs_encoder_release(self.audio);
+            for a in &self.audio {
+                obs::obs_encoder_release(*a);
+            }
         }
     }
 }
@@ -122,6 +245,7 @@ struct Out {
     output: *mut obs::obs_output_t,
     service: *mut obs::obs_service_t,
     watch: Arc<Watch>,
+    replay: bool,
 }
 
 impl Out {
@@ -129,7 +253,7 @@ impl Out {
         kind: &str,
         name: &str,
         settings: &Data,
-        enc: &Encoders,
+        enc: Option<&Encoders>,
         service: *mut obs::obs_service_t,
     ) -> anyhow::Result<Self> {
         unsafe {
@@ -145,12 +269,21 @@ impl Out {
                 }
                 bail!("출력({kind})을 만들지 못했습니다.");
             }
-            obs::obs_output_set_video_encoder(output, enc.video);
-            obs::obs_output_set_audio_encoder(output, enc.audio, 0);
+            if let Some(enc) = enc {
+                obs::obs_output_set_video_encoder(output, enc.video);
+                for (idx, a) in enc.audio.iter().enumerate() {
+                    obs::obs_output_set_audio_encoder(output, *a, idx);
+                }
+            } else {
+                // 가상 카메라는 인코딩하지 않은 현재 프로그램 영상을 받는다.
+                obs::obs_output_set_media(output, obs::obs_get_video(), ptr::null_mut());
+            }
             if !service.is_null() {
                 obs::obs_output_set_service(output, service);
+                obs::obs_output_set_reconnect_settings(output, 10, 2);
             }
             let watch = Arc::new(Watch {
+                saved: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 code: AtomicI64::new(0),
@@ -159,7 +292,12 @@ impl Out {
             let data = Arc::as_ptr(&watch) as *mut c_void;
             obs::signal_handler_connect(handler, c"start".as_ptr(), Some(on_start), data);
             obs::signal_handler_connect(handler, c"stop".as_ptr(), Some(on_stop), data);
+            let replay = kind == "replay_buffer";
+            if replay {
+                obs::signal_handler_connect(handler, c"saved".as_ptr(), Some(on_saved), data);
+            }
             Ok(Self {
+                replay,
                 output,
                 service,
                 watch,
@@ -232,6 +370,9 @@ impl Drop for Out {
             // 신호를 뗀 뒤에는 콜백이 오지 않으므로 watch 를 내려놓아도 된다.
             obs::signal_handler_disconnect(handler, c"start".as_ptr(), Some(on_start), data);
             obs::signal_handler_disconnect(handler, c"stop".as_ptr(), Some(on_stop), data);
+            if self.replay {
+                obs::signal_handler_disconnect(handler, c"saved".as_ptr(), Some(on_saved), data);
+            }
             obs::obs_output_release(self.output);
             if !self.service.is_null() {
                 obs::obs_service_release(self.service);
@@ -253,23 +394,63 @@ pub struct TargetSpec {
 pub struct EncodeSettings {
     pub video_kbps: u32,
     pub audio_kbps: u32,
+    /// `encoder` 가 `Auto` 일 때 그래픽 카드 인코더를 먼저 쓸지.
     pub prefer_hardware: bool,
+    pub encoder: EncoderChoice,
+    pub rate: RateControl,
+    /// 키프레임 간격(초). 방송 플랫폼은 대개 2초를 요구한다.
+    pub keyint_sec: u32,
+    pub speed: Speed,
+    /// `rate` 가 `Cqp` 일 때의 품질 값. 작을수록 화질이 좋고 파일이 크다.
+    pub cqp: u32,
+    /// 출력 높이. 0 이면 캔버스 크기 그대로.
+    pub height: u32,
+    /// 쓸 소리 트랙(비트 0 = 트랙 1 … 비트 5 = 트랙 6). 송출은 가장 앞의 하나만 쓴다.
+    pub tracks: u32,
+}
+
+impl EncodeSettings {
+    /// 세부 설정은 기본값으로 두고 비트레이트만 정한다.
+    pub fn simple(video_kbps: u32, audio_kbps: u32, prefer_hardware: bool) -> Self {
+        Self {
+            video_kbps,
+            audio_kbps,
+            prefer_hardware,
+            encoder: EncoderChoice::Auto,
+            rate: RateControl::Cbr,
+            keyint_sec: 2,
+            speed: Speed::Balanced,
+            cqp: 23,
+            height: 0,
+            tracks: 1,
+        }
+    }
+}
+
+/// 녹화에만 있는 선택.
+#[derive(Clone, Copy, Default)]
+pub struct RecordOptions {
+    /// 이 시간(분)마다 새 파일로 나눈다. 0 이면 나누지 않는다.
+    pub split_minutes: u32,
 }
 
 struct Live {
+    started_at: Instant,
     id: String,
     name: String,
     out: Out,
     last_bytes: u64,
     last_at: Instant,
     kbps: f64,
+    /// 송출 지연(초). 이 시간이 지나야 시청자에게 보이기 시작한다.
+    delay: u32,
 }
 
 /// 화면에 보여 줄 송출 대상 상태.
 #[derive(Serialize, Clone)]
 pub struct LiveState {
     pub id: String,
-    /// live, reconnecting
+    /// live, reconnecting, waiting(송출 지연이 차는 중)
     pub state: &'static str,
     pub kbps: u32,
 }
@@ -278,21 +459,49 @@ pub struct LiveState {
 pub struct Stats {
     pub fps: f64,
     pub kbps: u32,
+    /// 네트워크가 느려 버린 프레임과 보낸 프레임 전체.
     pub dropped: i64,
     pub frames: i64,
+    /// 이 프로그램이 쓰는 CPU(%)와 메모리(MB).
+    pub cpu: f64,
+    pub memory_mb: u64,
+    /// 화면 한 장을 그리는 데 걸린 평균 시간(ms).
+    pub frame_ms: f64,
+    /// 제때 그리지 못한 프레임과 그린 프레임 전체.
+    pub lagged: u32,
+    pub rendered: u32,
+    /// 인코더가 밀려 건너뛴 프레임과 넘긴 프레임 전체.
+    pub skipped: u32,
+    pub encoded: u32,
+    /// 녹화 폴더가 있는 디스크의 남은 공간(GB).
+    pub disk_free_gb: f64,
 }
 
 struct Recording {
+    started_at: Instant,
+    layout: Layout,
     out: Out,
     _enc: Encoders,
     path: PathBuf,
+}
+
+struct Replay {
+    out: Out,
+    _enc: Encoders,
+    pending: Option<Instant>,
+    last_request: Option<Instant>,
+    started: Instant,
+    seconds: u32,
 }
 
 #[derive(Default)]
 pub struct Outputs {
     // 출력을 인코더보다 먼저 내려놓도록 이 순서로 둔다.
     live: Vec<Live>,
-    recording: Option<Recording>,
+    recording: Vec<Recording>,
+    replay: Option<Replay>,
+    camera: Option<Out>,
+    clip: Option<String>,
     enc_main: Option<Encoders>,
     enc_vertical: Option<Encoders>,
     seq: u32,
@@ -307,19 +516,51 @@ impl Outputs {
     }
 
     pub fn recording(&self) -> bool {
-        self.recording.is_some()
+        !self.recording.is_empty()
     }
 
     pub fn recording_path(&self) -> Option<&Path> {
-        self.recording.as_ref().map(|r| r.path.as_path())
+        self.recording.first().map(|r| r.path.as_path())
     }
 
     pub fn any_active(&self) -> bool {
-        self.streaming() || self.recording()
+        self.streaming() || self.recording() || self.replay.is_some() || self.camera.is_some()
     }
 
     pub fn vertical_in_use(&self) -> bool {
-        self.enc_vertical.is_some()
+        self.enc_vertical.is_some() || self.recording.iter().any(|r| r.layout == Layout::Vertical)
+    }
+
+    pub fn dual_recording(&self) -> bool {
+        self.recording.len() == 2
+    }
+
+    pub fn replay_seconds(&self) -> Option<u32> {
+        self.replay.as_ref().map(|r| r.seconds)
+    }
+
+    pub fn saving_clip(&self) -> bool {
+        self.replay.as_ref().is_some_and(|r| r.pending.is_some())
+    }
+
+    pub fn saved_clip(&mut self) -> Option<String> {
+        self.clip.take()
+    }
+
+    pub fn camera_active(&self) -> bool {
+        self.camera.is_some()
+    }
+
+    pub fn record_layout(&self) -> Option<Layout> {
+        self.recording.first().map(|r| r.layout)
+    }
+
+    pub fn record_seconds(&self) -> u64 {
+        self.recording.first().map_or(0, |r| r.started_at.elapsed().as_secs())
+    }
+
+    pub fn stream_seconds(&self) -> u64 {
+        self.live.iter().map(|l| l.started_at.elapsed().as_secs()).max().unwrap_or(0)
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -333,6 +574,8 @@ impl Outputs {
         targets: &[TargetSpec],
         settings: EncodeSettings,
         vertical_video: *mut obs::video_t,
+        vertical_kbps: u32,
+        delay_sec: u32,
     ) -> anyhow::Result<StartReport> {
         if self.streaming() {
             bail!("이미 송출 중입니다.");
@@ -349,11 +592,11 @@ impl Outputs {
             }
         }
 
-        let ids = pick_video_encoders(settings.prefer_hardware);
+        let ids = pick_video_encoders(&settings);
         let mut report = StartReport::new();
         for video_id in &ids {
             let (result, encoder_trouble) =
-                self.try_start(targets, settings, video_id, vertical_video)?;
+                self.try_start(targets, settings, video_id, vertical_video, vertical_kbps, delay_sec)?;
             report = result;
             // 서버 주소나 키가 틀린 것이면 인코더를 바꿔도 소용없다.
             if self.streaming() || !encoder_trouble {
@@ -377,6 +620,8 @@ impl Outputs {
         settings: EncodeSettings,
         video_id: &str,
         vertical_video: *mut obs::video_t,
+        vertical_kbps: u32,
+        delay_sec: u32,
     ) -> anyhow::Result<(StartReport, bool)> {
         let mut encoder_trouble = false;
         self.enc_main = None;
@@ -386,20 +631,23 @@ impl Outputs {
             self.enc_main = Some(Encoders::create(
                 &format!("stream{seq}"),
                 video_id,
+                &settings,
                 settings.video_kbps,
-                settings.audio_kbps,
                 unsafe { obs::obs_get_video() },
+                false,
             )?);
         }
         if targets.iter().any(|t| t.layout == Layout::Vertical) {
             self.enc_vertical = Some(Encoders::create(
                 &format!("stream{seq}v"),
                 video_id,
-                settings.video_kbps,
-                settings.audio_kbps,
+                &settings,
+                vertical_kbps,
                 vertical_video,
+                false,
             )?);
         }
+        let delay_sec = delay_sec.min(1800);
 
         // 먼저 모두 시작을 걸어 두고, 그다음 한꺼번에 기다린다(대상마다 15초씩 기다리지 않게).
         let mut pending: Vec<(usize, Out)> = Vec::new();
@@ -415,7 +663,7 @@ impl Outputs {
             service_settings.set_str("key", &t.key);
             let service = unsafe {
                 obs::obs_service_create(
-                    c"rtmp_custom".as_ptr(),
+                    crate::service::ID.as_ptr(),
                     cs(&format!("service{seq}-{idx}")).as_ptr(),
                     service_settings.as_ptr(),
                     ptr::null_mut(),
@@ -429,7 +677,7 @@ impl Outputs {
                 "rtmp_output",
                 &format!("stream{seq}-{idx}"),
                 &Data::new(),
-                enc,
+                Some(enc),
                 service,
             ) {
                 Ok(out) => out,
@@ -438,6 +686,10 @@ impl Outputs {
                     continue;
                 }
             };
+            if delay_sec > 0 {
+                // 끊겼다 다시 붙어도 밀린 만큼은 그대로 이어서 보낸다.
+                unsafe { obs::obs_output_set_delay(out.output, delay_sec, obs::OBS_OUTPUT_DELAY_PRESERVE) };
+            }
             match out.begin() {
                 Ok(()) => pending.push((idx, out)),
                 Err(e) => {
@@ -457,12 +709,14 @@ impl Outputs {
                 } else if out.started() {
                     let t = &targets[idx];
                     self.live.push(Live {
+                        started_at: Instant::now(),
                         id: t.id.clone(),
                         name: t.name.clone(),
                         out,
                         last_bytes: 0,
                         last_at: Instant::now(),
                         kbps: 0.0,
+                        delay: delay_sec,
                     });
                 } else if Instant::now() >= deadline {
                     out.stop(EXIT_GRACE);
@@ -504,9 +758,12 @@ impl Outputs {
         path: &Path,
         format: &str,
         settings: EncodeSettings,
+        layout: Layout,
+        video: *mut obs::video_t,
+        options: RecordOptions,
     ) -> anyhow::Result<()> {
-        if self.recording() {
-            bail!("이미 녹화 중입니다.");
+        if self.recording.iter().any(|r| r.layout == layout) {
+            bail!("이미 녹화 중인 방향입니다.");
         }
         let path_str = path
             .to_str()
@@ -520,21 +777,40 @@ impl Outputs {
         };
         let out_settings = Data::new();
         out_settings.set_str("path", &path_str);
+        if options.split_minutes > 0 {
+            // 첫 파일은 `path` 에, 그 뒤 파일은 같은 폴더에 시각을 이름으로 해서 생긴다.
+            let dir = path.parent().and_then(Path::to_str).unwrap_or(".").replace('\\', "/");
+            let tail = if layout == Layout::Vertical { " vertical" } else { "" };
+            out_settings.set_str("directory", &dir);
+            out_settings.set_str("format", &format!("%CCYY-%MM-%DD %hh-%mm-%ss{tail}"));
+            out_settings.set_str("extension", format);
+            out_settings.set_bool("allow_spaces", true);
+            out_settings.set_bool("allow_overwrite", false);
+            out_settings.set_bool("split_file", true);
+            out_settings.set_int("max_time_sec", options.split_minutes.min(600) as i64 * 60);
+            out_settings.set_int("max_size_mb", 0);
+        }
 
         let mut last = anyhow!("녹화를 시작하지 못했습니다.");
-        for video_id in pick_video_encoders(settings.prefer_hardware) {
+        for video_id in pick_video_encoders(&settings) {
             let seq = self.next_seq();
-            let enc = Encoders::create(
+            let enc = match Encoders::create(
                 &format!("record{seq}"),
                 &video_id,
+                &settings,
                 settings.video_kbps,
-                settings.audio_kbps,
-                unsafe { obs::obs_get_video() },
-            )?;
-            let out = Out::create(kind, &format!("record{seq}"), &out_settings, &enc, ptr::null_mut())?;
+                video,
+                true,
+            ) {
+                Ok(enc) => enc,
+                Err(e) => { last = e; continue; }
+            };
+            let out = Out::create(kind, &format!("record{seq}"), &out_settings, Some(&enc), ptr::null_mut())?;
             match wait_started(&out, Duration::from_secs(8)) {
                 Ok(()) => {
-                    self.recording = Some(Recording {
+                    self.recording.push(Recording {
+                        started_at: Instant::now(),
+                        layout,
                         out,
                         _enc: enc,
                         path: path.to_path_buf(),
@@ -551,23 +827,130 @@ impl Outputs {
     }
 
     pub fn stop_recording(&mut self, grace: Duration) -> anyhow::Result<PathBuf> {
-        let rec = self
-            .recording
-            .take()
-            .ok_or_else(|| anyhow!("녹화 중이 아닙니다."))?;
-        rec.out.stop(grace);
-        Ok(rec.path)
+        let path = self.recording_path().ok_or_else(|| anyhow!("녹화 중이 아닙니다."))?.to_owned();
+        for r in &self.recording {
+            if r.out.active() { unsafe { obs::obs_output_stop(r.out.output) }; }
+        }
+        let mut error = None;
+        for r in self.recording.drain(..) {
+            if !r.out.wait_inactive(grace) {
+                unsafe { obs::obs_output_force_stop(r.out.output) };
+                r.out.wait_inactive(grace);
+                error = Some("녹화 종료 시간이 초과됐습니다. 파일을 확인하세요.");
+            }
+            if let Some(code) = r.out.stopped_code().filter(|code| *code != 0) {
+                error = Some(stop_reason(code));
+            } else if !r.path.metadata().is_ok_and(|m| m.len() > 0) {
+                error = Some("녹화 파일을 확인할 수 없습니다. 저장 경로와 여유 공간을 확인하세요.");
+            }
+        }
+        if let Some(message) = error { bail!("{message}"); }
+        Ok(path)
+    }
+
+    pub fn camera(&mut self, enabled: bool) -> anyhow::Result<()> {
+        if !enabled {
+            if let Some(out) = self.camera.take() { out.stop(STOP_GRACE); }
+        } else if self.camera.is_none() {
+            if !enum_ids(obs::obs_enum_output_types).iter().any(|s| s == "virtualcam_output") {
+                bail!("OBS 가상 카메라를 먼저 등록하고 HooK Live를 다시 열어 주세요.");
+            }
+            let out = Out::create("virtualcam_output", "hook-camera", &Data::new(), None, ptr::null_mut())?;
+            wait_started(&out, STOP_GRACE).map_err(|err| anyhow!("가상 카메라를 시작하지 못했습니다. 다른 앱에서 송출 중인지 확인하세요. {err}"))?;
+            self.camera = Some(out);
+        }
+        Ok(())
+    }
+
+    pub fn start_replay(&mut self, dir: &Path, seconds: u32, settings: EncodeSettings) -> anyhow::Result<()> {
+        if self.replay.is_some() { bail!("이미 다시보기를 수집 중입니다."); }
+        let seconds = seconds.clamp(5, 120);
+        let opts = Data::new();
+        opts.set_str("directory", dir.to_str().ok_or_else(|| anyhow!("저장 경로를 확인하세요."))?);
+        let session = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+        opts.set_str("format", &format!("Replay_%CCYY-%MM-%DD_%hh-%mm-%ss_{session}"));
+        opts.set_str("extension", "mkv");
+        opts.set_bool("allow_overwrite", false);
+        opts.set_int("max_time_sec", seconds.into());
+        opts.set_int("max_size_mb", 256);
+        let mut last = anyhow!("다시보기 버퍼를 열 수 없습니다.");
+        for id in pick_video_encoders(&settings) {
+            let name = format!("replay{}", self.next_seq());
+            let enc = match Encoders::create(&name, &id, &settings, settings.video_kbps, unsafe { obs::obs_get_video() }, false) {
+                Ok(enc) => enc,
+                Err(e) => { last = e; continue; }
+            };
+            let out = Out::create("replay_buffer", &name, &opts, Some(&enc), ptr::null_mut())?;
+            match wait_started(&out, STOP_GRACE) {
+                Ok(()) => {
+                    self.replay = Some(Replay { out, _enc: enc, pending: None, last_request: None, started: Instant::now(), seconds });
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    pub fn save_replay(&mut self) -> anyhow::Result<()> {
+        let r = self.replay.as_mut().ok_or_else(|| anyhow!("다시보기를 먼저 켜세요."))?;
+        if r.pending.is_some() { bail!("이전 클립을 저장 중입니다."); }
+        if r.last_request.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            bail!("1초 후에 다음 클립을 저장할 수 있습니다.");
+        }
+        if r.started.elapsed() < Duration::from_secs(2) { bail!("다시보기 시작 후 2초부터 저장할 수 있습니다."); }
+        unsafe {
+            let handler = obs::obs_output_get_proc_handler(r.out.output);
+            let mut data: obs::calldata_t = std::mem::zeroed();
+            let ok = obs::proc_handler_call(handler, c"save".as_ptr(), &mut data);
+            obs::bfree(data.stack.cast());
+            if !ok { bail!("클립 저장을 요청하지 못했습니다."); }
+        }
+        r.pending = Some(Instant::now());
+        r.last_request = r.pending;
+        Ok(())
+    }
+
+    pub fn stop_replay(&mut self) -> anyhow::Result<()> {
+        if self.saving_clip() { bail!("클립 저장이 끝난 후 꺼 주세요."); }
+        if let Some(r) = self.replay.take() { r.out.stop(STOP_GRACE); }
+        Ok(())
     }
 
     /// 스스로 멈춘 출력을 치우고, 알릴 말이 있으면 돌려준다.
     pub fn sweep(&mut self) -> Option<String> {
-        let mut notice = None;
-        if let Some(code) = self.recording.as_ref().and_then(|r| r.out.stopped_code()) {
-            self.recording = None;
-            notice = Some(format!("녹화가 멈췄습니다. {}", stop_reason(code)));
+        let mut gone = Vec::new();
+        if let Some(code) = self.recording.iter().find_map(|r| r.out.stopped_code()) {
+            let _ = self.stop_recording(STOP_GRACE);
+            gone.push(format!("녹화가 멈췄습니다. {}", stop_reason(code)));
+        }
+        if let Some(code) = self.camera.as_ref().and_then(Out::stopped_code) {
+            self.camera = None;
+            gone.push(format!("가상 카메라가 멈췄습니다. {}", stop_reason(code)));
+        }
+        if let Some(r) = self.replay.as_mut() {
+            if let Some(code) = r.out.stopped_code() {
+                self.replay = None;
+                gone.push(format!("다시보기가 멈췄습니다. {}", stop_reason(code)));
+            } else if r.out.watch.saved.swap(false, Ordering::AcqRel) {
+                r.pending = None;
+                // saved 신호 뒤에만 경로가 유효하다. OBS가 할당한 문자열은 먼저 복사한다.
+                unsafe {
+                    let handler = obs::obs_output_get_proc_handler(r.out.output);
+                    let mut data: obs::calldata_t = std::mem::zeroed();
+                    let mut path = ptr::null();
+                    if obs::proc_handler_call(handler, c"get_last_replay".as_ptr(), &mut data)
+                        && obs::calldata_get_string(&data, c"path".as_ptr(), &mut path) {
+                        self.clip = Some(st(path));
+                    }
+                    obs::bfree(data.stack.cast());
+                }
+            } else if r.pending.is_some_and(|t| t.elapsed() > Duration::from_secs(25)) {
+                r.pending = None;
+                gone.push("클립 저장을 확인하지 못했습니다. 저장 폴더와 여유 공간을 확인하세요.".into());
+            }
         }
         let before = self.live.len();
-        let mut gone = Vec::new();
         self.live.retain(|live| match live.out.stopped_code() {
             Some(code) => {
                 gone.push(format!("'{}' 송출이 멈췄습니다. {}", live.name, stop_reason(code)));
@@ -579,10 +962,7 @@ impl Outputs {
             self.enc_main = None;
             self.enc_vertical = None;
         }
-        if !gone.is_empty() {
-            notice = Some(gone.join(" "));
-        }
-        notice
+        (!gone.is_empty()).then(|| gone.join(" "))
     }
 
     pub fn live_states(&mut self) -> Vec<LiveState> {
@@ -602,6 +982,8 @@ impl Outputs {
                     id: live.id.clone(),
                     state: if live.out.reconnecting() {
                         "reconnecting"
+                    } else if live.started_at.elapsed().as_secs() < live.delay as u64 {
+                        "waiting"
                     } else {
                         "live"
                     },
@@ -624,11 +1006,20 @@ impl Outputs {
             kbps: live.iter().map(|l| l.kbps).sum(),
             dropped,
             frames,
+            ..Stats::default()
         }
     }
 
     /// 프로그램을 닫을 때. 오래 기다리지 않는다.
     pub fn shutdown(&mut self) {
+        if let Some(cam) = self.camera.take() { cam.stop(EXIT_GRACE); }
+        if let Some(r) = self.replay.take() {
+            let deadline = Instant::now() + STOP_GRACE;
+            while r.pending.is_some() && !r.out.watch.saved.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(30));
+            }
+            r.out.stop(EXIT_GRACE);
+        }
         if self.streaming() {
             let _ = self.stop_stream(EXIT_GRACE);
         }
@@ -650,20 +1041,26 @@ fn wait_started(out: &Out, timeout: Duration) -> anyhow::Result<()> {
         }
         if Instant::now() >= deadline {
             out.stop(EXIT_GRACE);
-            bail!("녹화가 시작되지 않았습니다.");
+            bail!("출력이 시작되지 않았습니다.");
         }
         thread::sleep(Duration::from_millis(30));
     }
 }
 
-/// 쓸 영상 인코더를 좋은 순서로 고른다. 마지막은 항상 x264 다.
-fn pick_video_encoders(prefer_hardware: bool) -> Vec<String> {
+/// 쓸 영상 인코더를 좋은 순서로 고른다. 마지막은 항상 x264 다(고른 인코더가 안 되면 x264 로 이어 간다).
+fn pick_video_encoders(settings: &EncodeSettings) -> Vec<String> {
     let registered = enum_ids(obs::obs_enum_encoder_types);
+    let has = |id: &str| registered.iter().any(|r| r == id);
     let mut out = Vec::new();
-    if prefer_hardware {
-        if let Some(id) = HARDWARE.iter().find(|id| registered.iter().any(|r| r == *id)) {
-            out.push((*id).to_string());
+    match settings.encoder.id() {
+        Some(id) if id != X264 && has(id) => out.push(id.to_string()),
+        Some(_) => {}
+        None if settings.prefer_hardware => {
+            if let Some(id) = HARDWARE.iter().find(|id| has(id)) {
+                out.push((*id).to_string());
+            }
         }
+        None => {}
     }
     out.push(X264.to_string());
     out

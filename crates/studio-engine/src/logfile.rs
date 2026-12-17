@@ -1,7 +1,7 @@
 //! OBS 엔진이 남기는 기록을 파일에 적는다.
 //!
 //! 설치해서 쓰는 프로그램은 콘솔 창이 없어서, 파일로 남기지 않으면 문제가 생겼을 때 볼 것이 없다.
-//! 송출 키는 여기 적히지 않는다(OBS 는 서버 주소만 적는다).
+//! 서버 URL에 포함될 수 있는 개인 경로와 쿼리도 파일과 콘솔 양쪽에서 가린다.
 
 use std::fs::{self, File};
 use std::io::{LineWriter, Write};
@@ -40,6 +40,7 @@ impl FileLog {
 
 impl ObsLogger for FileLog {
     fn log(&mut self, level: ObsLogLevel, msg: String) {
+        let msg = redact_stream_urls(msg);
         if self.console {
             println!("[{level:?}] {msg}");
         }
@@ -47,6 +48,27 @@ impl ObsLogger for FileLog {
             let _ = writeln!(file, "{} [{level:?}] {msg}", stamp(false));
         }
     }
+}
+
+fn redact_stream_urls(mut msg: String) -> String {
+    let mut start = 0;
+    while let Some(offset) = msg[start..].find("rtmp") {
+        let i = start + offset;
+        if msg[i..].starts_with("rtmp://") || msg[i..].starts_with("rtmps://") {
+            let end = msg[i..].find(char::is_whitespace).map_or(msg.len(), |n| i + n);
+            msg.replace_range(i..end, "[RTMP]");
+            start = i + "[RTMP]".len();
+        } else {
+            start = i + 4;
+        }
+    }
+    msg
+}
+
+#[test]
+fn hides_ingest_addresses() {
+    let line = "rtmp stream 연결 rtmps://example.test/live?abc=123 및 rtmp://example.test/path";
+    assert_eq!(redact_stream_urls(line.into()), "rtmp stream 연결 [RTMP] 및 [RTMP]");
 }
 
 /// 오래된 기록 파일을 지워 [`KEEP`] 개 아래로 맞춘다.

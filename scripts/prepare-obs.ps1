@@ -39,9 +39,9 @@ if (-not $NoBrowser) {
 }
 
 # 플러그인: OBS 화면에 붙는 것은 뺀다. 브라우저(CEF)는 -NoBrowser 를 줄 때만 뺀다.
-$pluginSkip = @('frontend-tools*', 'obs-websocket*', 'decklink*', 'aja*', 'obs-vst*', 'obs-webrtc*', '*.pdb')
+$pluginSkip = @('rtmp-services*', 'frontend-tools*', 'obs-websocket*', 'decklink*', 'aja*', 'obs-vst*', 'obs-webrtc*', '*.pdb')
 $pluginSkipDirs = @()
-$dataSkipDirs = @('obs-studio', 'obs-scripting', 'frontend-tools', 'obs-websocket', 'decklink', 'decklink-output-ui',
+$dataSkipDirs = @('rtmp-services', 'obs-studio', 'obs-scripting', 'frontend-tools', 'obs-websocket', 'decklink', 'decklink-output-ui',
     'decklink-captions', 'aja', 'aja-output-ui', 'obs-vst', 'obs-webrtc')
 if ($NoBrowser) {
     $pluginSkip += @('obs-browser*', 'chrome_*', 'libcef*', 'libEGL*', 'libGLESv2*', 'vk_swiftshader*', 'vulkan-1*',

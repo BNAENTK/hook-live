@@ -19,6 +19,36 @@ pub struct ItemDto {
     pub locked: bool,
     pub video: bool,
     pub audio: bool,
+    /// 여러 소스를 한데 묶은 것인지.
+    pub group: bool,
+    /// 묶음 안에 든 것들. 위에 그려지는 것부터.
+    pub children: Vec<ChildDto>,
+    /// 아래 화면과 섞는 방식(normal, additive, ...).
+    pub blend: String,
+}
+
+#[derive(Serialize)]
+pub struct ChildDto {
+    pub id: i64,
+    pub name: String,
+    pub uuid: String,
+    pub kind: String,
+    pub visible: bool,
+}
+
+/// 묶음 안에 든 항목들. 맨 아래 것부터 나온다.
+pub(crate) fn group_items(group: *mut obs::obs_sceneitem_t) -> Vec<*mut obs::obs_sceneitem_t> {
+    let mut out: Vec<*mut obs::obs_sceneitem_t> = Vec::new();
+    unsafe {
+        if obs::obs_sceneitem_is_group(group) {
+            obs::obs_sceneitem_group_enum_items(
+                group,
+                Some(collect_item),
+                &mut out as *mut Vec<_> as *mut c_void,
+            );
+        }
+    }
+    out
 }
 
 /// 항목이 화면에서 차지하는 네모. 꼭짓점은 캔버스 좌표로 왼쪽 위부터 시계 방향이다.
@@ -38,7 +68,7 @@ pub struct FilterDto {
 }
 
 /// 추가하면 화면에 꽉 맞춰 놓는 종류. 나머지는 제 크기대로 놓는다.
-const FIT_KINDS: [&str; 6] = [
+pub(crate) const FIT_KINDS: [&str; 6] = [
     "monitor_capture",
     "window_capture",
     "game_capture",
@@ -47,7 +77,7 @@ const FIT_KINDS: [&str; 6] = [
     "ffmpeg_source",
 ];
 
-const ALIGN_TOP_LEFT: u32 = obs::OBS_ALIGN_LEFT | obs::OBS_ALIGN_TOP;
+pub(crate) const ALIGN_TOP_LEFT: u32 = obs::OBS_ALIGN_LEFT | obs::OBS_ALIGN_TOP;
 
 unsafe extern "C" fn collect_item(
     _scene: *mut obs::obs_scene_t,
@@ -74,20 +104,20 @@ pub(crate) fn items_of(scene: &Source) -> Vec<*mut obs::obs_sceneitem_t> {
     out
 }
 
-unsafe fn info_of(item: *mut obs::obs_sceneitem_t) -> obs::obs_transform_info {
+pub(crate) unsafe fn info_of(item: *mut obs::obs_sceneitem_t) -> obs::obs_transform_info {
     let mut info: obs::obs_transform_info = std::mem::zeroed();
     obs::obs_sceneitem_get_info2(item, &mut info);
     info
 }
 
-unsafe fn box_of(item: *mut obs::obs_sceneitem_t) -> M4 {
+pub(crate) unsafe fn box_of(item: *mut obs::obs_sceneitem_t) -> M4 {
     let mut m = M4::default();
     obs::obs_sceneitem_get_box_transform(item, m.as_obs());
     m
 }
 
 /// 정렬 값에서 기준점이 네모의 어디쯤인지(0=왼쪽·위, 0.5=가운데, 1=오른쪽·아래).
-fn align_frac(alignment: u32) -> (f32, f32) {
+pub(crate) fn align_frac(alignment: u32) -> (f32, f32) {
     let x = if alignment & obs::OBS_ALIGN_LEFT != 0 {
         0.0
     } else if alignment & obs::OBS_ALIGN_RIGHT != 0 {
@@ -133,7 +163,7 @@ pub(crate) unsafe fn place(
     obs::obs_sceneitem_set_info2(item, &info);
 }
 
-unsafe fn box_dto(item: *mut obs::obs_sceneitem_t) -> BoxDto {
+pub(crate) unsafe fn box_dto(item: *mut obs::obs_sceneitem_t) -> BoxDto {
     let m = box_of(item);
     let corner = |x, y| {
         let (cx, cy) = m.apply(x, y);
@@ -152,7 +182,7 @@ unsafe fn box_dto(item: *mut obs::obs_sceneitem_t) -> BoxDto {
 }
 
 /// 네모의 가운데가 `target` 에 오도록 옮긴다.
-unsafe fn recentre(item: *mut obs::obs_sceneitem_t, target: (f32, f32)) {
+pub(crate) unsafe fn recentre(item: *mut obs::obs_sceneitem_t, target: (f32, f32)) {
     let centre = box_of(item).apply(0.5, 0.5);
     let mut info = info_of(item);
     let (px, py) = xy(&info.pos);
@@ -183,13 +213,13 @@ fn filters_of(source: &Source) -> Vec<Source> {
 }
 
 impl Engine {
-    fn edit_scene_or_err(&self) -> anyhow::Result<Source> {
+    pub(crate) fn edit_scene_or_err(&self) -> anyhow::Result<Source> {
         self.edit_scene()
             .ok_or_else(|| anyhow!("편집할 장면이 없습니다."))
     }
 
     /// 편집 중인 장면에서 항목을 찾는다. 돌려준 장면을 들고 있는 동안 포인터가 유효하다.
-    fn item(&self, id: i64) -> anyhow::Result<(Source, *mut obs::obs_sceneitem_t)> {
+    pub(crate) fn item(&self, id: i64) -> anyhow::Result<(Source, *mut obs::obs_sceneitem_t)> {
         let scene = self.edit_scene_or_err()?;
         let item = unsafe {
             let ptr = obs::obs_scene_from_source(scene.ptr());
@@ -214,6 +244,20 @@ impl Engine {
             .into_iter()
             .filter_map(|item| unsafe {
                 let source = Source::from_borrowed(obs::obs_sceneitem_get_source(item))?;
+                let mut children: Vec<ChildDto> = group_items(item)
+                    .into_iter()
+                    .filter_map(|child| {
+                        let source = Source::from_borrowed(obs::obs_sceneitem_get_source(child))?;
+                        Some(ChildDto {
+                            id: obs::obs_sceneitem_get_id(child),
+                            name: source.name(),
+                            uuid: source.uuid(),
+                            kind: source.kind(),
+                            visible: obs::obs_sceneitem_visible(child),
+                        })
+                    })
+                    .collect();
+                children.reverse();
                 Some(ItemDto {
                     id: obs::obs_sceneitem_get_id(item),
                     name: source.name(),
@@ -223,6 +267,9 @@ impl Engine {
                     locked: obs::obs_sceneitem_locked(item),
                     video: source.has_video(),
                     audio: source.has_audio(),
+                    group: obs::obs_sceneitem_is_group(item),
+                    children,
+                    blend: crate::edit::blend_name(obs::obs_sceneitem_get_blending_mode(item)).to_string(),
                 })
             })
             .collect();
@@ -312,8 +359,15 @@ impl Engine {
             if self.layout == Layout::Main {
                 if let Some(pair) = self.vertical_scene(self.current) {
                     let source = obs::obs_sceneitem_get_source(item);
+                    // 장면 안에 넣은 장면은 세로 짝에 그 장면의 세로 짝으로 들어가 있다.
+                    let twin = self
+                        .scenes
+                        .iter()
+                        .position(|s| s.ptr() == source)
+                        .and_then(|idx| self.vertical_scene(idx));
                     for other in items_of(&pair) {
-                        if obs::obs_sceneitem_get_source(other) == source {
+                        let theirs = obs::obs_sceneitem_get_source(other);
+                        if theirs == source || twin.as_ref().is_some_and(|t| t.ptr() == theirs) {
                             obs::obs_sceneitem_remove(other);
                         }
                     }

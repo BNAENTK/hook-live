@@ -48,7 +48,7 @@ impl Engine {
         }
         let root = Data::new();
         root.set_str("name", "HooK Live");
-        if let Some(scene) = self.scenes.get(self.current) {
+        if let Some(scene) = self.scenes.get(self.program_index()) {
             root.set_str("current_scene", &scene.name());
             root.set_str("current_program_scene", &scene.name());
         }
@@ -98,7 +98,7 @@ impl Engine {
     /// OBS 의 장면 모음 파일도 읽는다.
     pub fn load_collection(&mut self, path: &Path) -> anyhow::Result<()> {
         if self.outputs.any_active() {
-            bail!("녹화와 송출을 멈춘 뒤에 불러올 수 있습니다.");
+            bail!("송출·녹화·다시보기·가상 카메라를 모두 중지한 뒤 불러올 수 있습니다.");
         }
         let path_str = path
             .to_str()
@@ -202,10 +202,11 @@ impl Engine {
         self.selected = 0;
         {
             let mut state = self.shared.lock();
-            state.scene = None;
+            state.set_scene(None, false);
             state.item = 0;
         }
         self.clear_meters();
+        self.program = None;
         unsafe {
             for (_, channel) in GLOBAL_AUDIO {
                 obs::obs_set_output_source(channel, ptr::null_mut());
@@ -214,7 +215,7 @@ impl Engine {
                 obs::obs_transition_clear(tr.ptr());
             }
             if let Some(v) = &self.vertical {
-                obs::obs_canvas_set_channel(v.canvas, 0, ptr::null_mut());
+                obs::obs_transition_clear(v.transition.ptr());
             }
         }
         for scene in self.scenes.drain(..).chain(self.held.drain(..)) {

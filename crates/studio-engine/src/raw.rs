@@ -87,8 +87,32 @@ impl Data {
         unsafe { obs::obs_data_set_array(self.0, cs(key).as_ptr(), val.0) }
     }
 
+    pub fn set_double(&self, key: &str, val: f64) {
+        unsafe { obs::obs_data_set_double(self.0, cs(key).as_ptr(), val) }
+    }
+
+    pub fn erase(&self, key: &str) {
+        unsafe { obs::obs_data_erase(self.0, cs(key).as_ptr()) }
+    }
+
+    /// 담긴 값을 모두 지우고 `other` 의 값으로 채운다.
+    pub fn replace_with(&self, other: &Data) {
+        unsafe {
+            obs::obs_data_clear(self.0);
+            obs::obs_data_apply(self.0, other.0);
+        }
+    }
+
     pub fn get_str(&self, key: &str) -> String {
         unsafe { st(obs::obs_data_get_string(self.0, cs(key).as_ptr())) }
+    }
+
+    pub fn get_int(&self, key: &str) -> i64 {
+        unsafe { obs::obs_data_get_int(self.0, cs(key).as_ptr()) }
+    }
+
+    pub fn get_bool(&self, key: &str) -> bool {
+        unsafe { obs::obs_data_get_bool(self.0, cs(key).as_ptr()) }
     }
 
     pub fn get_obj(&self, key: &str) -> Option<Data> {
@@ -274,6 +298,16 @@ impl Source {
 
     pub fn update(&self, settings: &Data) {
         unsafe { obs::obs_source_update(self.0, settings.as_ptr()) }
+    }
+
+    /// 저장 파일에 들어가는 모양 그대로(설정, 필터, 음량 포함).
+    pub fn saved(&self) -> Option<Data> {
+        unsafe { Data::from_owned(obs::obs_save_source(self.0)) }
+    }
+
+    /// 설정 창에는 나오지 않는 숨은 설정. 저장 파일에는 같이 들어간다.
+    pub fn private_settings(&self) -> Data {
+        unsafe { Data::from_owned(obs::obs_source_get_private_settings(self.0)) }.unwrap_or_default()
     }
 
     /// 저장 목록에서 빼고, 이 소스를 쓰는 장면 항목들도 떨어져 나가게 한다.

@@ -3,6 +3,7 @@ import { $, el } from "./api.js";
 
 let onChange = () => {};
 let closer = null;
+let restoreFocus = null;
 
 /** 팝업이 열리고 닫힐 때 불린다. 미리보기를 숨기고 되살리는 데 쓴다. */
 export function onModalChange(fn) {
@@ -19,6 +20,8 @@ export function isModalOpen() {
  */
 export function openModal({ title, body, buttons = [], wide = false, onClose }) {
   closeModal();
+  restoreFocus = document.activeElement;
+  for (const node of document.querySelectorAll("main, nav")) node.inert = true;
   $("modal-title").textContent = title;
   $("modal").querySelector(".modal").classList.toggle("is-wide", wide);
   $("modal-body").replaceChildren(body);
@@ -29,14 +32,15 @@ export function openModal({ title, body, buttons = [], wide = false, onClose }) 
         type: "button",
         text: b.label,
         onclick: async (e) => {
-          e.currentTarget.disabled = true;
+          const button = e.currentTarget;
+          button.disabled = true;
           let keep = false;
           try {
             keep = (await b.run?.()) === false;
           } finally {
-            e.currentTarget.disabled = false;
+            button.disabled = false;
           }
-          if (!keep) closeModal();
+          if (!keep && button.isConnected) closeModal();
         },
       }),
     ),
@@ -44,7 +48,7 @@ export function openModal({ title, body, buttons = [], wide = false, onClose }) 
   closer = onClose ?? null;
   $("modal").hidden = false;
   onChange();
-  const first = $("modal-body").querySelector("input, select, textarea, button");
+  const first = $("modal-body").querySelector("input, select, textarea, button") ?? $("modal-foot").querySelector("button") ?? $("modal-close");
   first?.focus();
   if (first?.select && first.type !== "password") first.select();
 }
@@ -52,6 +56,9 @@ export function openModal({ title, body, buttons = [], wide = false, onClose }) 
 export function closeModal() {
   if ($("modal").hidden) return;
   $("modal").hidden = true;
+  for (const node of document.querySelectorAll("main, nav")) node.inert = false;
+  restoreFocus?.focus({ preventScroll: true });
+  restoreFocus = null;
   $("modal-body").replaceChildren();
   const done = closer;
   closer = null;

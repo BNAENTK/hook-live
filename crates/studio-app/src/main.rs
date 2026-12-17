@@ -2,15 +2,21 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod extra;
 mod hotkeys;
+mod http;
+mod library;
+mod platforms;
 mod settings;
+mod tiktok;
+mod watch;
 mod win;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,20 +24,30 @@ use anyhow::{anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 use studio_engine::{
-    BoxDto, EncodeSettings, Engine, FilterDto, KindDto, Layout, Levels, PreviewRect, PropsDto,
+    BoxDto, Engine, FilterDto, KindDto, Layout, Levels, PreviewRect, PropsDto, RecordOptions,
     Snapshot, TargetSpec,
 };
-use tauri::{Manager, State, WebviewWindow, WindowEvent};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
 use hotkeys::Hotkeys;
-use settings::{Prefs, Settings, Target};
+use settings::{Prefs, Settings, Target, DEFAULT_NAME, KEY_MASK};
+
+/// 알림 영역 아이콘의 이름.
+const TRAY: &str = "main";
 
 /// 설정과 장면 묶음을 두는 곳: `%APPDATA%\HooK Live`.
-struct Dirs {
+pub(crate) struct Dirs {
     /// `%APPDATA%\HooK Live`. 설정, 장면, 플러그인 설정, 기록이 모두 이 안에 있다.
-    home: PathBuf,
-    settings: PathBuf,
-    scenes: PathBuf,
+    pub home: PathBuf,
+    pub settings: PathBuf,
+    /// 장면 묶음 파일(`<이름>.json`)을 두는 폴더.
+    pub collections: PathBuf,
+    /// 프로필 파일(`<이름>.json`)을 두는 폴더.
+    pub profiles: PathBuf,
+    /// 내려받은 스티커를 두는 폴더.
+    pub stickers: PathBuf,
 }
 
 impl Dirs {
@@ -39,57 +55,127 @@ impl Dirs {
         let base = std::env::var_os("APPDATA").ok_or_else(|| anyhow!("APPDATA 를 찾을 수 없습니다."))?;
         let dir = PathBuf::from(base).join("HooK Live");
         std::fs::create_dir_all(&dir)?;
-        Ok(Self {
+        let dirs = Self {
             settings: dir.join("settings.json"),
-            scenes: dir.join("scenes.json"),
+            collections: dir.join("collections"),
+            profiles: dir.join("profiles"),
+            stickers: dir.join("stickers"),
             home: dir,
-        })
+        };
+        std::fs::create_dir_all(&dirs.collections)?;
+        std::fs::create_dir_all(&dirs.profiles)?;
+        // 장면 묶음이 하나뿐이던 때의 파일을 새 자리로 옮긴다.
+        let old = dirs.home.join("scenes.json");
+        let first = dirs.collection(DEFAULT_NAME);
+        if old.exists() && !first.exists() {
+            if let Err(e) = std::fs::rename(&old, &first) {
+                log::warn!("예전 장면 묶음 파일을 옮기지 못했다: {e}");
+            }
+        }
+        Ok(dirs)
+    }
+
+    pub fn collection(&self, name: &str) -> PathBuf {
+        self.collections.join(format!("{name}.json"))
+    }
+
+    pub fn profile(&self, name: &str) -> PathBuf {
+        self.profiles.join(format!("{name}.json"))
     }
 }
 
-struct AppState {
+pub(crate) struct AppState {
     /// 엔진은 창이 닫힐 때 먼저 내려놓아야 해서 `Option` 으로 둔다.
-    engine: Mutex<Option<Engine>>,
+    pub engine: Mutex<Option<Engine>>,
     levels: OnceLock<Arc<Levels>>,
-    settings: Mutex<Settings>,
+    pub settings: Mutex<Settings>,
     hotkeys: Mutex<Option<Hotkeys>>,
     /// 닫는 중이면 true. 엔진을 내리는 동안 닫기가 또 와도 한 번만 처리한다.
-    closing: AtomicBool,
-    dirs: Dirs,
+    pub closing: AtomicBool,
+    pub dirs: Dirs,
+    /// 지금 쓰는 장면 묶음 파일. 잠깐만 잡고, 다른 잠금을 잡은 채로 기다리지 않는다.
+    pub scenes: Mutex<PathBuf>,
+    /// 눌러서 말하기 키(`watch::pack`). 0 이면 안 쓴다.
+    pub ptt_key: AtomicU32,
+    /// 맨 앞에 나온 창을 화면에 알릴지.
+    pub foreground: AtomicBool,
+    /// 최소화하면 알림 영역으로 보낼지.
+    tray_minimize: AtomicBool,
 }
 
-type Reply<T> = Result<T, String>;
+pub(crate) type Reply<T> = Result<T, String>;
 
-fn text(e: anyhow::Error) -> String {
+pub(crate) fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
-fn with_engine<T>(state: &AppState, f: impl FnOnce(&mut Engine) -> anyhow::Result<T>) -> Reply<T> {
+pub(crate) fn with_engine<T>(state: &AppState, f: impl FnOnce(&mut Engine) -> anyhow::Result<T>) -> Reply<T> {
     let mut guard = state.engine.lock().map_err(|_| "엔진 잠금이 깨졌습니다.".to_string())?;
     let engine = guard.as_mut().ok_or("엔진이 꺼져 있습니다.")?;
     f(engine).map_err(text)
 }
 
 /// 엔진을 바꾸고, 장면 묶음을 저장한 뒤, 새 상태를 돌려준다.
-fn edit(state: &AppState, f: impl FnOnce(&mut Engine) -> anyhow::Result<()>) -> Reply<Snapshot> {
+pub(crate) fn edit(state: &AppState, f: impl FnOnce(&mut Engine) -> anyhow::Result<()>) -> Reply<Snapshot> {
     with_engine(state, |engine| {
         f(engine)?;
-        autosave(engine, &state.dirs);
+        autosave(engine, state);
         Ok(engine.snapshot())
     })
 }
 
-fn autosave(engine: &Engine, dirs: &Dirs) {
-    if let Err(e) = engine.save_collection(&dirs.scenes) {
+/// 되돌릴 지점을 남기고 엔진을 바꾼다. 실패하면 남긴 지점을 버린다.
+/// `key` 가 같은 일이 바로 이어지면(끌기, 숫자 올리기) 한 번으로 친다.
+pub(crate) fn marked<T>(
+    engine: &mut Engine,
+    label: &str,
+    key: &str,
+    f: impl FnOnce(&mut Engine) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let fresh = engine.mark(label, key);
+    let out = f(engine);
+    if out.is_err() && fresh {
+        engine.unmark();
+    }
+    out
+}
+
+/// [`edit`] 와 같되 실행 취소로 되돌릴 수 있다.
+pub(crate) fn change(
+    state: &AppState,
+    label: &str,
+    key: &str,
+    f: impl FnOnce(&mut Engine) -> anyhow::Result<()>,
+) -> Reply<Snapshot> {
+    edit(state, |e| marked(e, label, key, f))
+}
+
+pub(crate) fn autosave(engine: &Engine, state: &AppState) {
+    let Ok(path) = state.scenes.lock().map(|p| p.clone()) else {
+        return;
+    };
+    if let Err(e) = engine.save_collection(&path) {
         log::warn!("장면 묶음을 저장하지 못했다: {e:#}");
     }
 }
 
-fn with_settings<T>(state: &AppState, f: impl FnOnce(&mut Settings) -> anyhow::Result<T>) -> Reply<T> {
+pub(crate) fn with_settings<T>(state: &AppState, f: impl FnOnce(&mut Settings) -> anyhow::Result<T>) -> Reply<T> {
     let mut guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
     let out = f(&mut guard).map_err(text)?;
     guard.save(&state.dirs.settings).map_err(text)?;
     Ok(out)
+}
+
+pub(crate) fn prefs_of(state: &AppState) -> Reply<Prefs> {
+    let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
+    Ok(guard.prefs.clone())
+}
+
+/// 오래 걸리는 일(인터넷 요청, 파일 옮겨 담기)을 화면이 멈추지 않게 다른 스레드에서 한다.
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Reply<T> + Send + 'static) -> Reply<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|_| "작업이 중단됐습니다.".to_string())?
 }
 
 fn owner(window: &WebviewWindow) -> *mut c_void {
@@ -112,7 +198,10 @@ fn levels(state: State<AppState>) -> HashMap<String, f32> {
 /// 바뀐 것을 저장만 한다. 끌기처럼 잦은 조작이 끝났을 때 화면이 부른다.
 #[tauri::command]
 fn commit(state: State<AppState>) -> Reply<Snapshot> {
-    edit(&state, |_| Ok(()))
+    edit(&state, |e| {
+        e.clear_guides();
+        Ok(())
+    })
 }
 
 // ── 미리보기 ──────────────────────────────────────────────────────────
@@ -122,6 +211,7 @@ fn commit(state: State<AppState>) -> Reply<Snapshot> {
 fn set_preview_rect(
     window: WebviewWindow,
     state: State<AppState>,
+    monitor: Option<bool>,
     x: i32,
     y: i32,
     width: u32,
@@ -134,7 +224,14 @@ fn set_preview_rect(
     with_engine(&state, |engine| {
         // SAFETY: `hwnd` 는 지금 이 명령을 받은 살아 있는 창이다. 창이 닫히기 전에
         // `on_window_event` 가 엔진을 내려놓아 미리보기를 먼저 없앤다.
-        unsafe { engine.place_preview(hwnd, PreviewRect { x, y, width, height }) }
+        let rect = PreviewRect { x, y, width, height };
+        unsafe {
+            if monitor.unwrap_or(false) {
+                engine.place_monitor(hwnd, rect)
+            } else {
+                engine.place_preview(hwnd, rect)
+            }
+        }
     })
 }
 
@@ -158,22 +255,35 @@ fn layout_set(state: State<AppState>, layout: Layout) -> Reply<Snapshot> {
 
 #[tauri::command]
 fn scene_add(state: State<AppState>, name: String) -> Reply<Snapshot> {
-    edit(&state, |e| e.add_scene(&name))
+    change(&state, "장면 추가", "scene", |e| e.add_scene(&name))
 }
 
 #[tauri::command]
 fn scene_rename(state: State<AppState>, idx: usize, name: String) -> Reply<Snapshot> {
-    edit(&state, |e| e.rename_scene(idx, &name))
+    change(&state, "장면 이름 바꾸기", "scene", |e| e.rename_scene(idx, &name))
 }
 
 #[tauri::command]
 fn scene_remove(state: State<AppState>, idx: usize) -> Reply<Snapshot> {
-    edit(&state, |e| e.remove_scene(idx))
+    change(&state, "장면 지우기", "scene", |e| e.remove_scene(idx))
 }
 
 #[tauri::command]
 fn scene_select(state: State<AppState>, idx: usize) -> Reply<Snapshot> {
     edit(&state, |e| e.select_scene(idx))
+}
+
+#[tauri::command]
+fn studio_mode(state: State<AppState>, on: bool) -> Reply<Snapshot> {
+    with_engine(&state, |e| {
+        e.studio_mode(on);
+        Ok(e.snapshot())
+    })
+}
+
+#[tauri::command]
+fn take_scene(state: State<AppState>) -> Reply<Snapshot> {
+    edit(&state, Engine::take_scene)
 }
 
 #[tauri::command]
@@ -203,9 +313,21 @@ fn source_kinds(state: State<AppState>) -> Reply<Vec<KindDto>> {
 }
 
 #[derive(Serialize)]
-struct Added {
-    uuid: String,
-    snap: Snapshot,
+pub(crate) struct Added {
+    pub uuid: String,
+    pub snap: Snapshot,
+}
+
+/// 소스를 지금 장면에 넣는다. 실행 취소로 되돌릴 수 있다.
+pub(crate) fn add_source(state: &AppState, kind: &str, name: &str, settings: Option<&Value>) -> Reply<Added> {
+    with_engine(state, |e| {
+        let uuid = marked(e, "소스 추가", "add", |e| e.add_source(kind, name, settings))?;
+        autosave(e, state);
+        Ok(Added {
+            uuid,
+            snap: e.snapshot(),
+        })
+    })
 }
 
 #[tauri::command]
@@ -215,39 +337,32 @@ fn source_add(
     name: String,
     settings: Option<Value>,
 ) -> Reply<Added> {
-    with_engine(&state, |e| {
-        let uuid = e.add_source(&kind, &name, settings.as_ref())?;
-        autosave(e, &state.dirs);
-        Ok(Added {
-            uuid,
-            snap: e.snapshot(),
-        })
-    })
+    add_source(&state, &kind, &name, settings.as_ref())
 }
 
 #[tauri::command]
 fn source_rename(state: State<AppState>, uuid: String, name: String) -> Reply<Snapshot> {
-    edit(&state, |e| e.rename_source(&uuid, &name))
+    change(&state, "소스 이름 바꾸기", "rename", |e| e.rename_source(&uuid, &name))
 }
 
 #[tauri::command]
 fn item_remove(state: State<AppState>, id: i64) -> Reply<Snapshot> {
-    edit(&state, |e| e.remove_item(id))
+    change(&state, "소스 지우기", "remove", |e| e.remove_item(id))
 }
 
 #[tauri::command]
 fn item_order(state: State<AppState>, id: i64, how: String) -> Reply<Snapshot> {
-    edit(&state, |e| e.reorder_item(id, &how))
+    change(&state, "순서 바꾸기", &format!("order:{id}"), |e| e.reorder_item(id, &how))
 }
 
 #[tauri::command]
 fn item_visible(state: State<AppState>, id: i64, on: bool) -> Reply<Snapshot> {
-    edit(&state, |e| e.set_item_visible(id, on))
+    change(&state, "보이기 바꾸기", "visible", |e| e.set_item_visible(id, on))
 }
 
 #[tauri::command]
 fn item_locked(state: State<AppState>, id: i64, on: bool) -> Reply<Snapshot> {
-    edit(&state, |e| e.set_item_locked(id, on))
+    change(&state, "잠금 바꾸기", "locked", |e| e.set_item_locked(id, on))
 }
 
 #[tauri::command]
@@ -267,7 +382,7 @@ fn item_box(state: State<AppState>, id: i64) -> Reply<BoxDto> {
 
 #[tauri::command]
 fn item_move(state: State<AppState>, id: i64, dx: f32, dy: f32) -> Reply<BoxDto> {
-    with_engine(&state, |e| e.move_item(id, dx, dy))
+    with_engine(&state, |e| marked(e, "옮기기", &format!("move:{id}"), |e| e.move_item(id, dx, dy)))
 }
 
 #[tauri::command]
@@ -280,19 +395,21 @@ fn item_resize(
     py: f32,
     free: bool,
 ) -> Reply<BoxDto> {
-    with_engine(&state, |e| e.resize_item(id, hx, hy, px, py, free))
+    with_engine(&state, |e| {
+        marked(e, "크기 바꾸기", &format!("resize:{id}"), |e| e.resize_item(id, hx, hy, px, py, free))
+    })
 }
 
 #[tauri::command]
 fn item_crop(state: State<AppState>, id: i64, hx: f32, hy: f32, px: f32, py: f32) -> Reply<BoxDto> {
-    with_engine(&state, |e| e.crop_item(id, hx, hy, px, py))
+    with_engine(&state, |e| marked(e, "자르기", &format!("crop:{id}"), |e| e.crop_item(id, hx, hy, px, py)))
 }
 
 #[tauri::command]
 fn item_arrange(state: State<AppState>, id: i64, how: String) -> Reply<BoxDto> {
     with_engine(&state, |e| {
-        let b = e.arrange_item(id, &how)?;
-        autosave(e, &state.dirs);
+        let b = marked(e, "맞추기", "arrange", |e| e.arrange_item(id, &how))?;
+        autosave(e, &state);
         Ok(b)
     })
 }
@@ -307,8 +424,8 @@ fn source_props(state: State<AppState>, uuid: String) -> Reply<PropsDto> {
 #[tauri::command]
 fn source_update(state: State<AppState>, uuid: String, patch: Value) -> Reply<PropsDto> {
     with_engine(&state, |e| {
-        let props = e.update_source(&uuid, &patch)?;
-        autosave(e, &state.dirs);
+        let props = marked(e, "소스 설정", &format!("props:{uuid}"), |e| e.update_source(&uuid, &patch))?;
+        autosave(e, &state);
         Ok(props)
     })
 }
@@ -332,7 +449,7 @@ fn filter_kinds(state: State<AppState>, uuid: String) -> Reply<Vec<KindDto>> {
 fn filter_add(state: State<AppState>, uuid: String, kind: String) -> Reply<String> {
     with_engine(&state, |e| {
         let id = e.add_filter(&uuid, &kind)?;
-        autosave(e, &state.dirs);
+        autosave(e, &state);
         Ok(id)
     })
 }
@@ -366,7 +483,7 @@ fn filter_update(
 ) -> Reply<PropsDto> {
     with_engine(&state, |e| {
         let props = e.update_filter(&uuid, &filter, &patch)?;
-        autosave(e, &state.dirs);
+        autosave(e, &state);
         Ok(props)
     })
 }
@@ -390,10 +507,15 @@ fn audio_monitor(state: State<AppState>, uuid: String, mode: i32) -> Reply<Snaps
 }
 
 #[tauri::command]
+fn audio_sync(state: State<AppState>, uuid: String, ms: i64) -> Reply<Snapshot> {
+    edit(&state, |e| e.set_audio_sync(&uuid, ms))
+}
+
+#[tauri::command]
 fn audio_add(state: State<AppState>, mic: bool) -> Reply<Added> {
     with_engine(&state, |e| {
         let uuid = e.add_audio_device(mic)?;
-        autosave(e, &state.dirs);
+        autosave(e, &state);
         Ok(Added {
             uuid,
             snap: e.snapshot(),
@@ -410,7 +532,7 @@ fn audio_remove(state: State<AppState>, uuid: String) -> Reply<Snapshot> {
 
 /// 화면에 보내는 송출 대상. 키 자체는 보내지 않고 있는지만 알린다.
 #[derive(Serialize)]
-struct TargetView {
+pub(crate) struct TargetView {
     id: String,
     name: String,
     server: String,
@@ -419,7 +541,7 @@ struct TargetView {
     enabled: bool,
 }
 
-fn target_views(settings: &Settings) -> Vec<TargetView> {
+pub(crate) fn target_views(settings: &Settings) -> Vec<TargetView> {
     settings
         .targets
         .iter()
@@ -523,7 +645,7 @@ struct StreamStarted {
 
 #[tauri::command]
 fn stream_start(state: State<AppState>) -> Reply<StreamStarted> {
-    let (specs, encode) = {
+    let (specs, encode, vertical_kbps, delay) = {
         let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
         let mut specs = Vec::new();
         for t in guard.targets.iter().filter(|t| t.enabled) {
@@ -541,12 +663,18 @@ fn stream_start(state: State<AppState>) -> Reply<StreamStarted> {
                 layout: t.layout,
             });
         }
-        (specs, guard.prefs.stream_encode())
+        let encode = guard.prefs.stream_encode();
+        (
+            specs,
+            encode,
+            guard.prefs.vertical_video_kbps.unwrap_or(encode.video_kbps),
+            guard.prefs.stream_delay,
+        )
     };
     with_engine(&state, |engine| {
         let names: HashMap<String, String> =
             specs.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
-        let report = engine.start_stream(&specs, encode)?;
+        let report = engine.start_dual_stream(&specs, encode, vertical_kbps, delay)?;
         Ok(StreamStarted {
             results: report
                 .into_iter()
@@ -570,22 +698,57 @@ fn stream_stop(state: State<AppState>) -> Reply<Snapshot> {
 }
 
 #[tauri::command]
-fn record_start(state: State<AppState>) -> Reply<Snapshot> {
-    let (dir, format, encode) = {
-        let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
-        (
-            PathBuf::from(&guard.prefs.record_dir),
-            guard.prefs.record_format.clone(),
-            guard.prefs.record_encode(),
-        )
+fn record_start(state: State<AppState>, layout: Option<Layout>, both: Option<bool>) -> Reply<Snapshot> {
+    let prefs = prefs_of(&state)?;
+    let (dir, format, encode) = (PathBuf::from(&prefs.record_dir), prefs.record_format.clone(), prefs.record_encode());
+    let options = RecordOptions {
+        split_minutes: prefs.record_split_min,
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("녹화 폴더를 만들지 못했습니다: {e}"))?;
-    let name = chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string();
-    let path = dir.join(format!("{name}.{format}"));
+    let name = chrono::Local::now().format("%Y-%m-%d %H-%M-%S%.3f").to_string();
+    let layout = layout.unwrap_or(Layout::Main);
+    let suffix = if layout == Layout::Vertical { " vertical" } else { "" };
+    let path = dir.join(format!("{name}{suffix}.{format}"));
     with_engine(&state, |e| {
-        e.start_recording(&path, &format, encode)?;
+        if path.exists() { bail!("같은 이름의 녹화 파일이 있습니다. 다시 시도하세요."); }
+        if both.unwrap_or(false) {
+            let vertical = dir.join(format!("{name} vertical.{format}"));
+            e.record_pair(&path, &vertical, &format, encode, options)?;
+        } else {
+            e.record_layout(&path, &format, encode, layout, options)?;
+        }
         Ok(e.snapshot())
     })
+}
+
+#[tauri::command]
+fn replay_toggle(state: State<AppState>, enabled: bool) -> Reply<Snapshot> {
+    let prefs = prefs_of(&state)?;
+    with_engine(&state, |e| {
+        if enabled {
+            let dir = Path::new(&prefs.record_dir);
+            std::fs::create_dir_all(dir)?;
+            e.start_replay(dir, prefs.replay_seconds, prefs.record_encode())?;
+        } else {
+            e.stop_replay()?;
+        }
+        Ok(e.snapshot())
+    })
+}
+
+#[tauri::command]
+fn replay_save(state: State<AppState>) -> Reply<Snapshot> {
+    with_engine(&state, |e| { e.save_replay()?; Ok(e.snapshot()) })
+}
+
+#[tauri::command]
+fn camera_toggle(state: State<AppState>, enabled: bool) -> Reply<Snapshot> {
+    with_engine(&state, |e| { e.camera(enabled)?; Ok(e.snapshot()) })
+}
+
+#[tauri::command]
+fn tiktok_center() {
+    win::open(Path::new("https://livecenter.tiktok.com/activity/obs_onboarding"));
 }
 
 #[derive(Serialize)]
@@ -595,13 +758,26 @@ struct RecordStopped {
 }
 
 #[tauri::command]
-fn record_stop(state: State<AppState>) -> Reply<RecordStopped> {
-    with_engine(&state, |e| {
-        let path = e.stop_recording()?;
-        Ok(RecordStopped {
-            path: path.display().to_string(),
-            snap: e.snapshot(),
-        })
+fn record_stop(app: AppHandle, state: State<AppState>) -> Reply<RecordStopped> {
+    let remux = prefs_of(&state)?.record_remux;
+    let (path, snap) = with_engine(&state, |e| Ok((e.stop_recording()?, e.snapshot())))?;
+    // mkv 로 녹화했으면 뒤에서 mp4 로 옮겨 담는다. 끝나면 화면에 알린다.
+    if remux && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mkv")) {
+        let from = path.clone();
+        std::thread::spawn(move || {
+            let payload = match studio_engine::remux(&from) {
+                Ok(made) => serde_json::json!({ "path": made.display().to_string(), "error": null }),
+                Err(e) => {
+                    log::warn!("녹화 파일을 mp4 로 옮겨 담지 못했다: {e:#}");
+                    serde_json::json!({ "path": from.display().to_string(), "error": format!("{e:#}") })
+                }
+            };
+            let _ = app.emit("remux-done", payload);
+        });
+    }
+    Ok(RecordStopped {
+        path: path.display().to_string(),
+        snap,
     })
 }
 
@@ -609,44 +785,78 @@ fn record_stop(state: State<AppState>) -> Reply<RecordStopped> {
 
 #[tauri::command]
 fn prefs_get(state: State<AppState>) -> Reply<Prefs> {
-    let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
-    Ok(guard.prefs.clone())
+    Ok(prefs_of(&state)?.masked())
 }
 
 #[derive(Serialize)]
-struct PrefsSaved {
+pub(crate) struct PrefsSaved {
     prefs: Prefs,
     /// 다른 프로그램이 이미 쓰고 있어 잡지 못한 단축키의 동작 이름.
     failed_hotkeys: Vec<String>,
     snap: Snapshot,
 }
 
-#[tauri::command]
-fn prefs_save(state: State<AppState>, prefs: Prefs) -> Reply<PrefsSaved> {
-    let prefs = prefs.cleaned().map_err(text)?;
-    // 영상 설정은 엔진이 받아 줘야 저장한다(녹화·송출 중에는 거절된다).
+/// 새 설정을 엔진과 단축키, 알림 영역에 먹인다. 영상 설정은 엔진이 받아 줘야 한다
+/// (녹화·송출 중에는 거절된다). 그 뒤에야 `store` 로 설정 파일에 적는다.
+pub(crate) fn install_prefs(
+    app: &AppHandle,
+    prefs: Prefs,
+    also: impl FnOnce(&mut Engine),
+    store: impl FnOnce(&mut Settings, &Prefs),
+) -> Reply<PrefsSaved> {
+    let state = app.state::<AppState>();
     let snap = with_engine(&state, |e| {
         e.set_video(prefs.video)?;
         e.set_vertical(prefs.vertical)?;
-        autosave(e, &state.dirs);
+        e.set_stats_dir(Path::new(&prefs.record_dir));
+        also(e);
+        autosave(e, &state);
         Ok(e.snapshot())
     })?;
     let failed_hotkeys = bind_hotkeys(&state, &prefs);
     with_settings(&state, |s| {
-        let (kind, ms) = (s.prefs.transition_kind.clone(), s.prefs.transition_ms);
-        s.prefs = prefs.clone();
-        s.prefs.transition_kind = kind;
-        s.prefs.transition_ms = ms;
+        store(s, &prefs);
         Ok(())
     })?;
+    follow_prefs(app, &prefs);
     Ok(PrefsSaved {
-        prefs,
+        prefs: prefs.masked(),
         failed_hotkeys,
         snap,
     })
 }
 
-fn bind_hotkeys(state: &AppState, prefs: &Prefs) -> Vec<String> {
+/// 설정에서 바로 읽어 쓰는 값들을 새 설정에 맞춘다.
+fn follow_prefs(app: &AppHandle, prefs: &Prefs) {
+    let state = app.state::<AppState>();
+    state.ptt_key.store(watch::pack(&prefs.ptt_key), Ordering::Relaxed);
+    state.tray_minimize.store(prefs.tray_minimize, Ordering::Relaxed);
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        let _ = tray.set_visible(prefs.tray_minimize);
+    }
+}
+
+#[tauri::command]
+fn prefs_save(app: AppHandle, state: State<AppState>, prefs: Prefs) -> Reply<PrefsSaved> {
+    let mut prefs = prefs.cleaned().map_err(text)?;
+    // 따로 저장하는 값(전환, 워터마크, 배경음악)과 가려서 보낸 키는 넣어 둔 것을 그대로 쓴다.
+    let old = prefs_of(&state)?;
+    prefs.transition_kind = old.transition_kind;
+    prefs.transition_ms = old.transition_ms;
+    prefs.transition_settings = old.transition_settings;
+    prefs.watermark = old.watermark;
+    prefs.bgm_files = old.bgm_files;
+    prefs.bgm_volume = old.bgm_volume;
+    prefs.bgm_shuffle = old.bgm_shuffle;
+    prefs.giphy_key = match prefs.giphy_key.trim() {
+        "" => String::new(),
+        KEY_MASK => old.giphy_key,
+        key => win::protect(key).ok_or("GIPHY 키를 안전하게 저장하지 못했습니다.")?,
+    };
+    install_prefs(&app, prefs, |_| {}, |s, prefs| s.prefs = prefs.clone())
+}
+
+pub(crate) fn bind_hotkeys(state: &AppState, prefs: &Prefs) -> Vec<String> {
     let binds: Vec<(String, String)> = prefs
         .hotkeys
         .iter()
@@ -690,9 +900,14 @@ fn collection_export(state: State<AppState>, path: String) -> Reply<()> {
     with_engine(&state, |e| e.save_collection(Path::new(&path)))
 }
 
+/// 파일의 장면 묶음을 지금 묶음 자리에 불러온다. 되돌릴 지점은 모두 버린다.
 #[tauri::command]
 fn collection_import(state: State<AppState>, path: String) -> Reply<Snapshot> {
-    edit(&state, |e| e.load_collection(Path::new(&path)))
+    edit(&state, |e| {
+        e.load_collection(Path::new(&path))?;
+        e.clear_history();
+        Ok(())
+    })
 }
 
 /// 탐색기에서 폴더를 연다. 있는 폴더만 연다.
@@ -708,8 +923,7 @@ fn open_folder(path: String) -> Reply<()> {
 
 #[tauri::command]
 fn record_dir(state: State<AppState>) -> Reply<String> {
-    let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
-    Ok(guard.prefs.record_dir.clone())
+    Ok(prefs_of(&state)?.record_dir)
 }
 
 /// 유케가 켜져 있는지. 유케는 오버레이를 이 포트에서 내준다.
@@ -721,31 +935,47 @@ fn yukke_running() -> bool {
 
 // ── 시작과 끝 ─────────────────────────────────────────────────────────
 
-fn start_engine(settings: &Settings, dirs: &Dirs) -> anyhow::Result<Engine> {
-    let prefs = &settings.prefs;
-    let mut engine = Engine::start(prefs.video, &dirs.home)?;
+/// 영상 크기 말고 설정에서 엔진으로 넘어가는 것들: 전환, 워터마크, 배경음악.
+pub(crate) fn apply_extras(engine: &mut Engine, prefs: &Prefs) {
+    engine.restore_transition_settings(&prefs.transition_settings);
     if let Err(e) = engine.set_transition(&prefs.transition_kind, prefs.transition_ms) {
         log::warn!("전환 효과를 되살리지 못했다: {e:#}");
     }
+    engine.set_stats_dir(Path::new(&prefs.record_dir));
+    let mark = prefs.watermark.clone().filter(|w| !w.path.is_empty());
+    if let Err(e) = engine.set_watermark(mark) {
+        log::warn!("워터마크를 되살리지 못했다: {e:#}");
+    }
+    engine.set_bgm(prefs.bgm_files.clone(), prefs.bgm_shuffle);
+    engine.set_bgm_volume(prefs.bgm_volume);
+}
+
+fn start_engine(settings: &Settings, dirs: &Dirs, scenes: &Path) -> anyhow::Result<Engine> {
+    let prefs = &settings.prefs;
+    let mut engine = Engine::start(prefs.video, &dirs.home)?;
     if prefs.vertical {
         if let Err(e) = engine.set_vertical(true) {
             log::warn!("세로 화면을 켜지 못했다: {e:#}");
         }
     }
-    let loaded = dirs.scenes.exists()
-        && match engine.load_collection(&dirs.scenes) {
+    let loaded = scenes.exists()
+        && match engine.load_collection(scenes) {
             Ok(()) => true,
             Err(e) => {
                 // 읽지 못한 파일은 지우지 않고 옆에 남겨 둔다.
                 log::warn!("장면 묶음을 읽지 못했다: {e:#}");
-                let _ = std::fs::copy(&dirs.scenes, dirs.scenes.with_extension("broken.json"));
+                let _ = std::fs::copy(scenes, scenes.with_extension("broken.json"));
                 false
             }
         };
     if !loaded {
         engine.default_collection()?;
-        autosave(&engine, dirs);
+        if let Err(e) = engine.save_collection(scenes) {
+            log::warn!("장면 묶음을 저장하지 못했다: {e:#}");
+        }
     }
+    apply_extras(&mut engine, prefs);
+    engine.clear_history();
     Ok(engine)
 }
 
@@ -764,6 +994,49 @@ fn init_log(home: &Path) {
     builder.init();
 }
 
+/// 알림 영역에서 창을 다시 꺼낸다.
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// 알림 영역 아이콘. 설정에서 켰을 때만 보인다.
+fn build_tray(app: &AppHandle, visible: bool) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "HooK Live 열기", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "끝내기", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut tray = TrayIconBuilder::with_id(TRAY)
+        .tooltip("HooK Live")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main(app),
+            "quit" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.close();
+                }
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?.set_visible(visible)
+}
+
 fn main() {
     let dirs = match Dirs::new() {
         Ok(dirs) => dirs,
@@ -773,24 +1046,36 @@ fn main() {
         }
     };
     init_log(&dirs.home);
-    let settings = Settings::load(&dirs.settings);
+    let mut settings = Settings::load(&dirs.settings);
+    if library::valid_name(&settings.collection).is_err() {
+        settings.collection = DEFAULT_NAME.into();
+    }
+    if library::valid_name(&settings.profile).is_err() {
+        settings.profile = DEFAULT_NAME.into();
+    }
+    let scenes = dirs.collection(&settings.collection);
 
     let result = tauri::Builder::default()
         .manage(AppState {
             engine: Mutex::new(None),
             levels: OnceLock::new(),
+            ptt_key: AtomicU32::new(watch::pack(&settings.prefs.ptt_key)),
+            tray_minimize: AtomicBool::new(settings.prefs.tray_minimize),
             settings: Mutex::new(settings),
             hotkeys: Mutex::new(None),
             closing: AtomicBool::new(false),
             dirs,
+            scenes: Mutex::new(scenes),
+            foreground: AtomicBool::new(false),
         })
         .setup(|app| {
             let state: State<AppState> = app.state();
             let engine = {
                 let settings = state.settings.lock().expect("설정 잠금");
-                start_engine(&settings, &state.dirs)
+                let scenes = state.scenes.lock().expect("장면 묶음 잠금").clone();
+                start_engine(&settings, &state.dirs, &scenes)
             };
-            let engine = match engine {
+            let mut engine = match engine {
                 Ok(engine) => engine,
                 Err(e) => {
                     win::alert(&format!(
@@ -799,6 +1084,11 @@ fn main() {
                     return Err(e.into());
                 }
             };
+            // 엔진이 스스로 바뀌었을 때(멀티뷰에서 장면을 눌렀을 때) 화면이 다시 읽게 한다.
+            let handle = app.handle().clone();
+            engine.set_notify(Arc::new(move || {
+                let _ = handle.emit("engine-changed", ());
+            }));
             let _ = state.levels.set(engine.levels());
             *state.engine.lock().expect("엔진 잠금") = Some(engine);
 
@@ -806,29 +1096,58 @@ fn main() {
             *state.hotkeys.lock().expect("단축키 잠금") = Some(hotkeys);
             let prefs = state.settings.lock().expect("설정 잠금").prefs.clone();
             bind_hotkeys(&state, &prefs);
+            if let Err(e) = build_tray(app.handle(), prefs.tray_minimize) {
+                log::warn!("알림 영역 아이콘을 만들지 못했다: {e}");
+            }
+            watch::spawn(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 닫기를 누르면 창은 바로 감추고, 엔진은 다른 스레드에서 내린 뒤에 프로그램을 끝낸다.
-            // 엔진을 내리는 동안에도 창 스레드는 메시지를 계속 돌려야 한다. 미리보기 자식 창을
-            // 없애거나 브라우저 소스(CEF)를 닫는 일이 이 스레드의 응답을 기다리기 때문이다.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let state: State<AppState> = window.state();
-                if state.closing.swap(true, Ordering::SeqCst) {
-                    api.prevent_close();
-                    return;
+            // 채팅 창 같은 딸린 창은 그냥 닫힌다.
+            if window.label() != "main" {
+                return;
+            }
+            let state: State<AppState> = window.state();
+            match event {
+                WindowEvent::Resized(_) => {
+                    // 최소화하면 작업 표시줄에서 빼고 알림 영역 아이콘만 남긴다.
+                    if state.tray_minimize.load(Ordering::Relaxed) && window.is_minimized().unwrap_or(false) {
+                        let _ = window.hide();
+                    }
                 }
-                let engine = state.engine.lock().ok().and_then(|mut g| g.take());
-                if let Some(engine) = engine {
-                    api.prevent_close();
-                    autosave(&engine, &state.dirs);
-                    let _ = window.hide();
-                    let app = window.app_handle().clone();
-                    std::thread::spawn(move || {
-                        drop(engine);
-                        app.exit(0);
-                    });
+                // 닫기를 누르면 창은 바로 감추고, 엔진은 다른 스레드에서 내린 뒤에 프로그램을 끝낸다.
+                // 엔진을 내리는 동안에도 창 스레드는 메시지를 계속 돌려야 한다. 미리보기 자식 창을
+                // 없애거나 브라우저 소스(CEF)를 닫는 일이 이 스레드의 응답을 기다리기 때문이다.
+                WindowEvent::CloseRequested { api, .. } => {
+                    if state.closing.swap(true, Ordering::SeqCst) {
+                        api.prevent_close();
+                        return;
+                    }
+                    let active = with_engine(&state, |e| Ok(e.any_output())).unwrap_or(false);
+                    if active && !win::confirm_exit(window.hwnd().map_or(std::ptr::null_mut(), |h| h.0 as *mut c_void)) {
+                        api.prevent_close();
+                        state.closing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    // 저장을 미뤄 둔 값(배경음악 음량)을 적는다.
+                    if let Ok(guard) = state.settings.lock() {
+                        if let Err(e) = guard.save(&state.dirs.settings) {
+                            log::warn!("설정을 저장하지 못했다: {e:#}");
+                        }
+                    }
+                    let engine = state.engine.lock().ok().and_then(|mut g| g.take());
+                    if let Some(engine) = engine {
+                        api.prevent_close();
+                        autosave(&engine, &state);
+                        let _ = window.hide();
+                        let app = window.app_handle().clone();
+                        std::thread::spawn(move || {
+                            drop(engine);
+                            app.exit(0);
+                        });
+                    }
                 }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -842,6 +1161,8 @@ fn main() {
             scene_rename,
             scene_remove,
             scene_select,
+            studio_mode,
+            take_scene,
             transition_kinds,
             transition_set,
             source_kinds,
@@ -872,6 +1193,7 @@ fn main() {
             audio_volume,
             audio_mute,
             audio_monitor,
+            audio_sync,
             audio_add,
             audio_remove,
             targets_get,
@@ -882,6 +1204,12 @@ fn main() {
             stream_stop,
             record_start,
             record_stop,
+            replay_toggle,
+            replay_save,
+            camera_toggle,
+            tiktok_center,
+            tiktok::tiktok_login,
+            tiktok::tiktok_login_available,
             prefs_get,
             prefs_save,
             pick_file,
@@ -891,28 +1219,79 @@ fn main() {
             collection_import,
             open_folder,
             record_dir,
-            yukke_running
+            yukke_running,
+            extra::undo,
+            extra::redo,
+            extra::item_copy,
+            extra::item_paste,
+            extra::item_duplicate,
+            extra::scene_duplicate,
+            extra::scene_move,
+            extra::scene_source_add,
+            extra::item_group,
+            extra::item_ungroup,
+            extra::child_visible,
+            extra::item_transform,
+            extra::item_transform_set,
+            extra::item_align,
+            extra::items_distribute,
+            extra::item_move_to,
+            extra::safe_area,
+            extra::media_state,
+            extra::media_action,
+            extra::screenshot,
+            extra::monitors,
+            extra::projector_open,
+            extra::projector_close,
+            extra::encoders,
+            extra::remux,
+            extra::audio_balance,
+            extra::audio_mono,
+            extra::audio_tracks,
+            extra::audio_ptt,
+            extra::transition_props,
+            extra::transition_update,
+            extra::scene_transition_get,
+            extra::scene_transition_set,
+            extra::foreground_watch,
+            extra::update_check,
+            extra::open_url,
+            extra::templates,
+            extra::template_apply,
+            extra::text_styles,
+            extra::text_style_add,
+            extra::giphy_search,
+            extra::sticker_add,
+            extra::bgm_state,
+            extra::bgm_set,
+            extra::bgm_play,
+            extra::bgm_stop,
+            extra::bgm_next,
+            extra::bgm_volume,
+            extra::watermark_set,
+            extra::nvidia_filters,
+            library::collections,
+            library::collection_switch,
+            library::collection_new,
+            library::collection_copy,
+            library::collection_rename,
+            library::collection_remove,
+            library::profiles,
+            library::profile_switch,
+            library::profile_new,
+            library::profile_remove,
+            platforms::platforms,
+            platforms::platform_config,
+            platforms::platform_login,
+            platforms::platform_logout,
+            platforms::platform_info,
+            platforms::platform_categories,
+            platforms::platform_apply,
+            platforms::platform_chat,
+            platforms::platform_viewers
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         log::error!("프로그램이 멈췄다: {e}");
-    }
-}
-
-impl Prefs {
-    fn stream_encode(&self) -> EncodeSettings {
-        EncodeSettings {
-            video_kbps: self.stream_video_kbps,
-            audio_kbps: self.stream_audio_kbps,
-            prefer_hardware: self.prefer_hardware,
-        }
-    }
-
-    fn record_encode(&self) -> EncodeSettings {
-        EncodeSettings {
-            video_kbps: self.record_video_kbps,
-            audio_kbps: self.stream_audio_kbps.max(160),
-            prefer_hardware: self.prefer_hardware,
-        }
     }
 }

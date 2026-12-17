@@ -13,11 +13,32 @@ param(
     [Parameter(Mandatory = $true)][string]$OutDir,
     [string]$MakeNsis,
     # Visual C++ 런타임 DLL 이 있는 폴더. 안 주면 설치된 Visual Studio 에서 찾는다.
-    [string]$CrtDir
+    [string]$CrtDir,
+    [ValidatePattern('^[A-Fa-f0-9]{40}$')][string]$SigningThumbprint,
+    [ValidatePattern('^https?://')][string]$TimestampServer
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
+if ($SigningThumbprint) {
+    $certificate = Get-ChildItem Cert:\CurrentUser\My,Cert:\LocalMachine\My -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $SigningThumbprint -and $_.HasPrivateKey -and
+            $_.NotBefore -le (Get-Date) -and $_.NotAfter -gt (Get-Date) } | Select-Object -First 1
+    if (-not $certificate) { throw '지정한 코드 서명 인증서 또는 개인 키가 없습니다.' }
+} elseif ($TimestampServer) { throw '타임스탬프 서버를 지정할 때는 서명 인증서도 필요합니다.' }
+
+function Set-HookLiveSignature([string]$File) {
+    if (-not $SigningThumbprint) { return }
+    $options = @{ FilePath=$File; Certificate=$certificate; HashAlgorithm='SHA256' }
+    if ($TimestampServer) { $options.TimeStampServer = $TimestampServer }
+    $result = Set-AuthenticodeSignature @options
+    $check = Get-AuthenticodeSignature -LiteralPath $File
+    if ($result.Status -ne 'Valid' -or $check.Status -ne 'Valid' -or
+        $check.SignerCertificate.Thumbprint -ne $SigningThumbprint -or
+        ($TimestampServer -and -not $check.TimeStamperCertificate)) {
+        throw "서명 검증 실패: $File ($($check.Status))"
+    }
+}
 $utf8 = New-Object Text.UTF8Encoding($true)
 
 foreach ($f in 'studio-app.exe', 'obs.dll', 'data', 'obs-plugins') {
@@ -32,10 +53,11 @@ $stage = Join-Path $OutDir 'stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
 & robocopy $ReleaseDir $stage /E /NFL /NDL /NJH /NJS /NP `
-    /XD .fingerprint build deps examples incremental `
-    /XF *.pdb *.d *.rlib *.lib *.exp .cargo-lock .cargo-artifact-lock .cargo-build-lock studio-app.exe smoke.exe | Out-Null
+    /XD .fingerprint build deps examples incremental rtmp-services `
+    /XF rtmp-services.dll *.pdb *.d *.rlib *.lib *.exp .cargo-lock .cargo-artifact-lock .cargo-build-lock studio-app.exe smoke.exe | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "복사 실패($LASTEXITCODE)" }
 Copy-Item (Join-Path $ReleaseDir 'studio-app.exe') (Join-Path $stage 'HooK Live.exe')
+Set-HookLiveSignature (Join-Path $stage 'HooK Live.exe')
 
 # 2. Visual C++ 런타임. OBS 와 이 프로그램이 쓰는데, 깔려 있지 않은 PC 가 있다.
 if (-not $CrtDir) {
@@ -67,5 +89,6 @@ $sizeKb = [int]((Get-ChildItem $stage -Recurse -File | Measure-Object Length -Su
 $setup = Join-Path $OutDir "HooK-Live-Setup-$version.exe"
 & $MakeNsis /V2 "/DSTAGE=$stage" "/DOUTFILE=$setup" "/DICON=$icon" "/DVERSION=$version" "/DSIZEKB=$sizeKb" $nsi
 if ($LASTEXITCODE -ne 0) { throw "makensis 실패($LASTEXITCODE)" }
+Set-HookLiveSignature $setup
 Remove-Item $nsi, $icon -Force
 "설치 파일: $setup ($([int]((Get-Item $setup).Length / 1MB)) MB, 설치 뒤 $([int]($sizeKb / 1KB)) MB)"

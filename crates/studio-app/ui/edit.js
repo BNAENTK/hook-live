@@ -12,6 +12,7 @@ const HANDLES = [
   [0, 1], [0.5, 1], [1, 1],
 ];
 const GRAB = 9; // 손잡이를 잡을 수 있는 거리(화면 화소)
+const SNAP = 8; // 끌 때 가장자리·가운데에 붙는 거리(화면 화소). Ctrl 을 누르면 붙지 않는다.
 
 let hooks = {
   canvas: () => ({ width: 1920, height: 1080 }),
@@ -23,7 +24,7 @@ let hooks = {
 };
 
 let box = null; // 고른 항목의 네모 { id, corners, locked }
-let drag = null; // { mode, hx, hy, sent: {x, y} }
+let drag = null; // 옮기기: { mode, start: {x, y}, min: {x, y} } · 크기·자르기: { mode, hx, hy }
 let pointer = null; // 마지막 마우스 자리(캔버스 좌표)와 조합 키
 let busy = false;
 let dirty = false;
@@ -123,11 +124,14 @@ function pump() {
   const id = box.id;
   let call;
   if (drag.mode === "move") {
-    const dx = pointer.x - drag.sent.x;
-    const dy = pointer.y - drag.sent.y;
-    drag.sent = { x: pointer.x, y: pointer.y };
-    if (dx === 0 && dy === 0) return pump();
-    call = invoke("item_move", { id, dx, dy });
+    // 끌기 시작 때의 네모 왼쪽 위 + 마우스가 움직인 만큼을 절대 좌표로 보낸다.
+    // 엔진이 화면 가장자리·가운데·다른 항목에 붙이고 맞춤선을 그린다.
+    call = invoke("item_move_to", {
+      id,
+      x: drag.min.x + (pointer.x - drag.start.x),
+      y: drag.min.y + (pointer.y - drag.start.y),
+      snap: pointer.ctrl ? 0 : SNAP * scale().kx,
+    });
   } else if (drag.mode === "crop") {
     call = invoke("item_crop", { id, hx: drag.hx, hy: drag.hy, px: pointer.x, py: pointer.y });
   } else {
@@ -156,12 +160,12 @@ preview.addEventListener("mousedown", async (e) => {
   if (e.button !== 0 || drag) return;
   preview.focus();
   const p = toCanvas(e);
-  pointer = { ...p, shift: e.shiftKey };
+  pointer = { ...p, shift: e.shiftKey, ctrl: e.ctrlKey };
 
   const h = handleAt(p);
   if (h) {
     // Alt 를 누르고 끌면 크기 대신 가장자리를 자른다.
-    drag = { mode: e.altKey ? "crop" : "resize", hx: h[0], hy: h[1], sent: p, moved: false };
+    drag = { mode: e.altKey ? "crop" : "resize", hx: h[0], hy: h[1], moved: false };
     e.preventDefault();
     return;
   }
@@ -171,7 +175,12 @@ preview.addEventListener("mousedown", async (e) => {
     box = picked;
     if (changed) hooks.onSelect(box?.id ?? 0);
     if (box && !box.locked && e.buttons === 1) {
-      drag = { mode: "move", sent: p, moved: false };
+      // 네모를 감싸는 상자의 왼쪽 위(꼭짓점 네 개의 가장 작은 x, y)를 기억한다.
+      const min = {
+        x: Math.min(...box.corners.map((c) => c[0])),
+        y: Math.min(...box.corners.map((c) => c[1])),
+      };
+      drag = { mode: "move", start: p, min, moved: false };
     }
   } catch (err) {
     hooks.onError(String(err));
@@ -184,7 +193,7 @@ window.addEventListener("mousemove", (e) => {
     if (e.target === preview) preview.style.cursor = cursorFor(p);
     return;
   }
-  pointer = { ...p, shift: e.shiftKey };
+  pointer = { ...p, shift: e.shiftKey, ctrl: e.ctrlKey };
   drag.moved = true;
   dirty = true;
   pump();

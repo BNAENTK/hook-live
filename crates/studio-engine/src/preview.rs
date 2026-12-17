@@ -44,8 +44,32 @@ pub struct PreviewState {
     pub vertical: bool,
     /// 편집 중인 장면. 고른 항목을 여기서 찾는다.
     pub scene: Option<Source>,
+    staged: bool,
     /// 고른 항목. 0 이면 없음.
     pub item: i64,
+    /// 안전 영역 선을 그릴지.
+    pub safe: bool,
+    /// 끌어 옮기는 동안 보여 줄 맞춤선: (세로선인지, 캔버스 좌표).
+    pub guides: Vec<(bool, f32)>,
+}
+
+impl PreviewState {
+    pub fn set_scene(&mut self, scene: Option<Source>, staged: bool) {
+        if self.staged == staged && self.scene.as_ref().map(Source::ptr) == scene.as_ref().map(Source::ptr) {
+            return;
+        }
+        // 대기 소스에는 화면 표시만 요청한다. 출력이나 오디오 믹스에 연결하지 않는다.
+        unsafe {
+            if let Some(old) = self.scene.as_ref().filter(|_| self.staged) {
+                obs::obs_source_dec_showing(old.ptr());
+            }
+            if let Some(new) = scene.as_ref().filter(|_| staged) {
+                obs::obs_source_inc_showing(new.ptr());
+            }
+        }
+        self.scene = scene;
+        self.staged = staged;
+    }
 }
 
 impl PreviewShared {
@@ -55,7 +79,10 @@ impl PreviewShared {
                 canvas: SendPtr(ptr::null_mut()),
                 vertical: false,
                 scene: None,
+                staged: false,
                 item: 0,
+                safe: false,
+                guides: Vec::new(),
             }),
         })
     }
@@ -308,7 +335,11 @@ unsafe extern "C" fn draw(param: *mut c_void, cx: u32, cy: u32) {
         w.round().max(1.0) as i32,
         h.round().max(1.0) as i32,
     );
-    if vertical {
+    if state.staged {
+        if let Some(scene) = &state.scene {
+            obs::obs_source_video_render(scene.ptr());
+        }
+    } else if vertical {
         obs::obs_render_canvas_texture_src_color_only(state.canvas.0);
     } else {
         obs::obs_render_main_texture_src_color_only();
@@ -328,8 +359,86 @@ unsafe extern "C" fn draw(param: *mut c_void, cx: u32, cy: u32) {
             }
         }
     }
+    if state.safe {
+        draw_safe_area(bw, bh, scale);
+    }
+    if !state.guides.is_empty() {
+        let half = 0.5 / scale;
+        let quads: Vec<[f32; 4]> = state
+            .guides
+            .iter()
+            .map(|&(upright, at)| match upright {
+                true => [at - half, 0.0, at + half, bh],
+                false => [0.0, at - half, bw, at + half],
+            })
+            .collect();
+        fill(&GUIDE, &quads);
+    }
     obs::gs_projection_pop();
     obs::gs_viewport_pop();
+}
+
+/// 맞춤선 색(밝은 하늘색). 테두리 색과 겹쳐도 구별된다.
+const GUIDE: V4 = V4([0.2, 0.85, 1.0, 1.0]);
+const SAFE: V4 = V4([1.0, 1.0, 1.0, 0.55]);
+
+/// 네모 `[x0, y0, x1, y1]` 들을 한 가지 색으로 채운다.
+pub(crate) unsafe fn fill(color_value: &V4, quads: &[[f32; 4]]) {
+    let solid = obs::obs_get_base_effect(obs::obs_base_effect_OBS_EFFECT_SOLID);
+    if solid.is_null() {
+        return;
+    }
+    let color = obs::gs_effect_get_param_by_name(solid, c"color".as_ptr());
+    let tech = obs::gs_effect_get_technique(solid, c"Solid".as_ptr());
+    if color.is_null() || tech.is_null() {
+        return;
+    }
+    // 비치는 색도 쓰므로 섞기를 켜고 그린다.
+    obs::gs_blend_state_push();
+    obs::gs_enable_blending(true);
+    obs::gs_blend_function(
+        obs::gs_blend_type_GS_BLEND_SRCALPHA,
+        obs::gs_blend_type_GS_BLEND_INVSRCALPHA,
+    );
+    obs::gs_effect_set_vec4(color, color_value.as_obs());
+    obs::gs_technique_begin(tech);
+    obs::gs_technique_begin_pass(tech, 0);
+    for q in quads {
+        obs::gs_render_start(true);
+        obs::gs_vertex2f(q[0], q[1]);
+        obs::gs_vertex2f(q[2], q[1]);
+        obs::gs_vertex2f(q[0], q[3]);
+        obs::gs_vertex2f(q[2], q[3]);
+        obs::gs_render_stop(obs::gs_draw_mode_GS_TRISTRIP);
+    }
+    obs::gs_technique_end_pass(tech);
+    obs::gs_technique_end(tech);
+    obs::gs_blend_state_pop();
+}
+
+/// 네모의 테두리만 그리는 네 줄.
+pub(crate) fn outline(x0: f32, y0: f32, x1: f32, y1: f32, t: f32) -> [[f32; 4]; 4] {
+    [
+        [x0, y0, x1, y0 + t],
+        [x0, y1 - t, x1, y1],
+        [x0, y0, x0 + t, y1],
+        [x1 - t, y0, x1, y1],
+    ]
+}
+
+/// 안전 영역: 바깥 선(화면의 93%)은 움직임이 잘리지 않는 범위, 안쪽 선(80%)은 글자를 두기 좋은 범위다.
+/// 가운데에는 십자 표시를 둔다.
+unsafe fn draw_safe_area(bw: f32, bh: f32, scale: f32) {
+    let t = 1.0 / scale;
+    let mut quads: Vec<[f32; 4]> = Vec::new();
+    for margin in [0.035, 0.1] {
+        let (mx, my) = (bw * margin, bh * margin);
+        quads.extend(outline(mx, my, bw - mx, bh - my, t));
+    }
+    let (cx, cy, arm) = (bw / 2.0, bh / 2.0, bh * 0.03);
+    quads.push([cx - arm, cy - t / 2.0, cx + arm, cy + t / 2.0]);
+    quads.push([cx - t / 2.0, cy - arm, cx + t / 2.0, cy + arm]);
+    fill(&SAFE, &quads);
 }
 
 /// 고른 항목의 테두리와 손잡이 8개. 좌표는 캔버스 단위, 굵기는 화면 화소 기준으로 맞춘다.

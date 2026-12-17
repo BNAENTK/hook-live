@@ -25,6 +25,18 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub fn confirm_exit(owner: *mut c_void) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    unsafe {
+        MessageBoxW(
+            owner,
+            wide("송출·녹화·다시보기 또는 가상 카메라가 작동 중입니다. 모두 중지하고 HooK Live를 닫을까요?").as_ptr(),
+            wide("HooK Live 종료").as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
 fn from_wide(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -207,6 +219,91 @@ pub fn open(path: &Path) {
             ptr::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// 기본 브라우저로 주소를 연다. `https://` 주소만 연다.
+pub fn open_url(url: &str) -> bool {
+    if !url.starts_with("https://") || url.contains(['"', ' ', '\r', '\n']) {
+        return false;
+    }
+    open(Path::new(url));
+    true
+}
+
+/// 추측할 수 없는 바이트. 로그인 요청을 구분하는 값에 쓴다.
+pub fn random_bytes(len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut out = vec![0u8; len];
+    let status = unsafe {
+        BCryptGenRandom(ptr::null_mut(), out.as_mut_ptr(), len as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    (status >= 0).then_some(out)
+}
+
+pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+    use windows_sys::Win32::Security::Cryptography::BCryptHash;
+    // Windows 10 부터 있는, 미리 열려 있는 SHA-256 손잡이(BCRYPT_SHA256_ALG_HANDLE).
+    const SHA256: *mut c_void = 0x41 as *mut c_void;
+    let mut out = [0u8; 32];
+    let status = unsafe {
+        BCryptHash(SHA256, ptr::null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32)
+    };
+    (status >= 0).then_some(out)
+}
+
+/// 주소에 넣어도 되는 base64(채움 글자 없음).
+pub fn base64url(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..=chunk.len() {
+            out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// 지금 키가 눌려 있는지. 다른 프로그램을 쓰는 중에도 안다.
+pub fn key_down(vk: u32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+/// 맨 앞에 나와 있는 창의 (제목, 실행 파일 이름).
+pub fn foreground() -> Option<(String, String)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut title = vec![0u16; 512];
+        let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+        let title = String::from_utf16_lossy(&title[..len]);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let mut exe = String::new();
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !process.is_null() {
+            let mut path = vec![0u16; 1024];
+            let mut size = path.len() as u32;
+            if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size) != 0 {
+                let full = String::from_utf16_lossy(&path[..size as usize]);
+                exe = full.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
+            }
+            CloseHandle(process);
+        }
+        Some((title, exe))
     }
 }
 

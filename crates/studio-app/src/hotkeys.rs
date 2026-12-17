@@ -96,6 +96,22 @@ impl Hotkeys {
     }
 }
 
+/// 눌러서 말하기 키를 읽는다. 글자 하나만이어도 된다(누르고 있는 동안만 보므로
+/// 다른 프로그램의 입력을 가로채지 않는다). 돌려주는 값은 (Ctrl, Shift, Alt 를 같이 눌러야 하는지, 가상 키 코드).
+pub fn parse_hold(combo: &str) -> Option<([bool; 3], u32)> {
+    let mut mods = [false; 3];
+    let mut key = None;
+    for part in combo.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part {
+            "Ctrl" => mods[0] = true,
+            "Shift" => mods[1] = true,
+            "Alt" => mods[2] = true,
+            other => key = Some(vk(other)?),
+        }
+    }
+    Some((mods, key?))
+}
+
 /// "Ctrl+Shift+F9" 같은 글자를 (조합 키, 가상 키 코드)로 바꾼다.
 fn parse(combo: &str) -> Option<(u32, u32)> {
     let mut mods = 0u32;

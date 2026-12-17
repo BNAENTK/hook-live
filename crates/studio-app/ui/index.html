@@ -8,9 +8,12 @@
 </head>
 <body>
   <nav class="rail" aria-label="주 메뉴">
-    <img class="rail-logo" src="logo.png" alt="HooK Live">
+    <div class="wordmark"><img class="rail-logo" src="logo.png" alt="">HooK Live</div>
     <button class="rail-item is-on" type="button" data-page="live">방송</button>
+    <button class="rail-item" type="button" data-page="platforms">연동</button>
+    <button class="rail-item" type="button" data-page="decor">꾸미기</button>
     <button class="rail-item" type="button" data-page="settings">설정</button>
+    <button class="rail-item" id="theme" type="button" aria-pressed="false">다크 모드</button>
     <div class="rail-foot" id="engine-info">엔진 시작 중…</div>
   </nav>
 
@@ -18,7 +21,7 @@
   <main class="page" id="page-live">
     <header class="bar">
       <h1>방송</h1>
-      <!-- 고른 소스를 미리보기 안에서 배치하는 단추들 -->
+      <!-- 고른 소스를 미리보기 안에서 배치하는 단추들. 미리보기 위에는 메뉴를 띄울 수 없어 전부 여기 늘어놓는다. -->
       <div class="arrange" id="arrange">
         <div class="seg" id="layout-seg" hidden>
           <button type="button" data-layout="main" class="is-on">가로</button>
@@ -30,40 +33,103 @@
         <button class="mini" type="button" data-how="center" title="화면 가운데로">가운데</button>
         <button class="mini" type="button" data-how="rotate" title="90도 돌리기">회전</button>
         <button class="mini" type="button" data-how="reset" title="위치·크기·자르기를 처음으로">초기화</button>
+        <button class="mini" type="button" id="tb-transform" data-need title="위치·크기·회전·자르기·혼합 모드를 숫자로 넣기">변형</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="mini" type="button" id="tb-undo" data-icon="undo" title="실행 취소 (Ctrl+Z)" aria-label="실행 취소" disabled></button>
+        <button class="mini" type="button" id="tb-redo" data-icon="redo" title="다시 실행 (Ctrl+Y)" aria-label="다시 실행" disabled></button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="mini" type="button" id="tb-copy" data-need data-icon="copy" title="복사 (Ctrl+C)" aria-label="복사"></button>
+        <button class="mini" type="button" id="tb-paste" data-icon="paste" title="붙여넣기 (Ctrl+V) · 같은 소스를 함께 씁니다. Shift 를 누른 채 누르면 소스까지 새로 만듭니다." aria-label="붙여넣기"></button>
+        <button class="mini" type="button" id="tb-dup" data-need data-icon="duplicate" title="복제 (Ctrl+D)" aria-label="복제"></button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="mini" type="button" data-need data-align="left" data-icon="alignLeft" title="화면 왼쪽에 붙이기" aria-label="화면 왼쪽에 붙이기"></button>
+        <button class="mini" type="button" data-need data-align="hcenter" data-icon="alignHCenter" title="가로 가운데로" aria-label="가로 가운데로"></button>
+        <button class="mini" type="button" data-need data-align="right" data-icon="alignRight" title="화면 오른쪽에 붙이기" aria-label="화면 오른쪽에 붙이기"></button>
+        <button class="mini" type="button" data-need data-align="top" data-icon="alignTop" title="화면 위에 붙이기" aria-label="화면 위에 붙이기"></button>
+        <button class="mini" type="button" data-need data-align="vcenter" data-icon="alignVCenter" title="세로 가운데로" aria-label="세로 가운데로"></button>
+        <button class="mini" type="button" data-need data-align="bottom" data-icon="alignBottom" title="화면 아래에 붙이기" aria-label="화면 아래에 붙이기"></button>
+        <button class="mini" type="button" id="tb-dist-h" data-icon="distH" title="가로로 고르게 벌리기 (잠그지 않은 보이는 소스 모두)" aria-label="가로로 고르게 벌리기"></button>
+        <button class="mini" type="button" id="tb-dist-v" data-icon="distV" title="세로로 고르게 벌리기 (잠그지 않은 보이는 소스 모두)" aria-label="세로로 고르게 벌리기"></button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="mini" type="button" id="tb-safe" data-icon="safe" aria-pressed="false" title="안전 영역 선 보이기 / 숨기기" aria-label="안전 영역 선"></button>
+        <button class="mini" type="button" id="tb-shot" data-icon="camera" title="스크린샷 찍기" aria-label="스크린샷 찍기"></button>
+        <button class="mini" type="button" id="tb-projector" data-icon="monitor" title="프로젝터 (다른 모니터·창에 띄우기)" aria-label="프로젝터"></button>
       </div>
       <div class="chips">
         <span class="chip" id="chip-video">–</span>
-        <span class="chip" id="chip-stats" hidden></span>
+        <span class="chip" id="chip-viewers" hidden></span>
         <span class="chip chip-on" id="chip-rec" hidden>● 녹화 중</span>
         <span class="chip chip-on" id="chip-live" hidden>● 송출 중</span>
       </div>
     </header>
 
     <div class="work">
-      <section class="preview-wrap" aria-label="미리보기">
-        <!-- 이 자리에 libobs 가 자식 창으로 직접 그린다. 마우스는 이 요소가 받는다. -->
-        <div class="preview" id="preview" tabindex="0"></div>
-        <!-- 팝업이 열려 미리보기를 숨겼을 때 보이는 자리 표시 -->
-        <div class="preview-hidden" id="preview-hidden" hidden>미리보기를 잠시 가렸습니다</div>
+      <section class="stage" aria-label="방송 화면">
+        <div class="stage-head">
+          <button type="button" class="mode" id="studio" aria-pressed="false" title="다음 장면을 먼저 준비하고 전환합니다">스튜디오 모드</button>
+          <button type="button" class="mode" id="dual" aria-pressed="false" hidden>두 화면 보기</button>
+          <span class="stage-tip" id="stage-tip"></span>
+          <button class="btn btn-key" type="button" id="take" hidden>출력으로 전환 →</button>
+        </div>
+        <div class="screens" id="screens">
+          <div class="screen">
+            <div class="screen-label"><b id="edit-badge">편집</b><span id="edit-name"></span></div>
+            <div class="preview-wrap">
+              <div class="preview" id="preview" tabindex="0" aria-label="편집할 화면"></div>
+              <div class="preview-hidden" id="preview-hidden" hidden>미리보기를 잠시 가렸습니다</div>
+            </div>
+          </div>
+          <div class="screen" id="monitor-screen" hidden>
+            <div class="screen-label"><b id="monitor-badge">출력</b><span id="monitor-name"></span></div>
+            <div class="preview-wrap"><div class="preview" id="monitor"></div></div>
+          </div>
+        </div>
+        <div class="telemetry">
+          <span id="health"></span>
+          <span id="video-rate"></span>
+          <span id="dropped"></span>
+          <span id="viewers" hidden></span>
+          <button type="button" class="mode" id="btn-stats" title="CPU, 메모리, 놓친 프레임 등 자세한 상태">통계</button>
+          <svg id="trend" viewBox="0 0 120 24" preserveAspectRatio="none" aria-label="최근 60초 총 송출 비트레이트" hidden>
+            <polyline id="rate-line" fill="none" stroke="currentColor" stroke-width="2"/>
+          </svg>
+        </div>
       </section>
 
       <aside class="side">
         <section class="panel">
-          <h2>방송 제어</h2>
+          <div class="panel-head">
+            <h2>방송 제어</h2>
+            <div class="tools">
+              <button class="mini" id="btn-timer" type="button" title="정한 시간 뒤에 송출·녹화를 멈춥니다">타이머</button>
+              <button class="mini" id="inspect" type="button">송출 점검</button>
+            </div>
+          </div>
           <div class="stack">
             <button class="btn btn-key" id="btn-live" type="button">송출 시작</button>
-            <button class="btn" id="btn-rec" type="button">녹화 시작</button>
+            <div class="record-row">
+              <button class="btn" id="btn-rec" type="button">녹화 시작</button>
+              <select id="rec-layout" aria-label="녹화할 출력 화면" hidden>
+                <option value="main">기본 화면</option><option value="vertical">세로 화면</option><option value="both">가로+세로</option>
+              </select>
+            </div>
+            <div class="clip-row">
+              <button class="btn" id="btn-replay" type="button" aria-pressed="false" title="기본 화면의 최근 영상을 메모리에 보관합니다">다시보기 켜기</button>
+              <button class="btn" id="btn-clip" type="button" disabled>클립 저장</button>
+            </div>
+            <button class="btn" id="btn-camera" type="button" aria-pressed="false" title="다른 앱에서 OBS Virtual Camera를 선택하세요. 기본 출력 영상만 전송합니다.">가상 카메라 시작</button>
           </div>
+          <p class="hint timer-line" id="timer-line" role="status" hidden></p>
           <p class="msg" id="msg" role="status" aria-live="polite"></p>
         </section>
 
-        <section class="panel">
+        <section class="panel" id="channels">
           <div class="panel-head">
             <h2>송출 대상</h2>
             <button class="mini" id="btn-add-target" type="button" title="송출 대상 추가">＋</button>
           </div>
           <ul class="list" id="targets"></ul>
-          <p class="hint" id="targets-empty">송출 대상이 없습니다. ＋ 를 눌러 서버 주소와 스트림 키를 넣어 주세요.</p>
+          <p class="hint" id="targets-empty">송출 대상이 없습니다. ＋ 를 눌러 서버 주소와 스트림 키를 넣거나, 왼쪽 '연동'에서 계정을 이어 주세요.</p>
         </section>
 
         <section class="panel">
@@ -72,6 +138,7 @@
             <select id="transition-kind" aria-label="전환 효과"></select>
             <input id="transition-ms" type="number" min="0" max="5000" step="50" aria-label="전환 시간(ms)">
             <span class="unit">ms</span>
+            <button class="mini" id="transition-props" type="button" title="고른 전환 효과의 세부 설정 (스팅어는 여기서 영상 파일을 고릅니다)">설정</button>
           </div>
         </section>
 
@@ -108,7 +175,11 @@
           <h2>장면</h2>
           <div class="tools">
             <button class="mini" id="scene-add" type="button" title="장면 추가">＋</button>
+            <button class="mini" id="scene-dup" type="button" data-icon="duplicate" title="장면 복제" aria-label="장면 복제"></button>
             <button class="mini" id="scene-rename" type="button" title="이름 바꾸기">✎</button>
+            <button class="mini" id="scene-up" type="button" title="위로">▲</button>
+            <button class="mini" id="scene-down" type="button" title="아래로">▼</button>
+            <button class="mini" id="scene-trans" type="button" data-icon="swap" title="이 장면 전환 (이 장면으로 넘어올 때만 쓰는 효과)" aria-label="이 장면 전환"></button>
             <button class="mini" id="scene-remove" type="button" title="장면 삭제">－</button>
           </div>
         </div>
@@ -124,6 +195,7 @@
             <button class="mini" id="item-filters" type="button" title="필터">◐</button>
             <button class="mini" id="item-up" type="button" title="위로">▲</button>
             <button class="mini" id="item-down" type="button" title="아래로">▼</button>
+            <button class="mini" id="item-group" type="button" data-icon="group" title="소스 묶기" aria-label="소스 묶기"></button>
             <button class="mini" id="item-remove" type="button" title="소스 삭제">－</button>
           </div>
         </div>
@@ -142,73 +214,214 @@
     </footer>
   </main>
 
-  <!-- 설정 화면 -->
+  <!-- 연동 화면: 플랫폼 계정을 잇고 방송 제목·카테고리·스트림 키를 받아 온다. -->
+  <main class="page page-simple" id="page-platforms" hidden>
+    <header class="bar"><h1>연동</h1></header>
+    <div class="pane scroll">
+      <p class="note">플랫폼 계정을 이으면 방송 제목과 카테고리를 여기서 넣고, 스트림 키를 받아 송출 대상으로 바로 등록할 수 있습니다. 틱톡은 방송 화면의 '송출 대상'에서 넣습니다.</p>
+      <p class="msg" id="platform-msg" role="status" aria-live="polite"></p>
+      <div class="cards" id="platform-list"></div>
+    </div>
+  </main>
+
+  <!-- 꾸미기 화면 -->
+  <main class="page page-simple" id="page-decor" hidden>
+    <header class="bar"><h1>꾸미기</h1></header>
+    <div class="pane scroll">
+      <p class="note">후원 알림이나 채팅창 같은 위젯은 유케 오버레이가 맡습니다. 방송 화면 오른쪽의 '유케 오버레이'에서 넣어 주세요.</p>
+      <div class="tabs" id="decor-tabs"></div>
+      <p class="msg" id="decor-msg" role="status" aria-live="polite"></p>
+      <div id="decor-body"></div>
+    </div>
+  </main>
+
+  <!-- 설정 화면. 왼쪽 목차로 나눠 한 번에 한 묶음만 보여 준다. -->
   <main class="page" id="page-settings" hidden>
     <header class="bar"><h1>설정</h1></header>
-    <div class="settings scroll">
-      <section class="panel">
-        <h2>영상</h2>
-        <div class="grid2">
-          <label class="field"><span>방송 화면 크기</span>
-            <select id="set-canvas"></select></label>
-          <label class="field"><span>초당 장수(fps)</span>
-            <select id="set-fps"><option>30</option><option>60</option></select></label>
+    <div class="settings-wrap">
+      <nav class="set-nav" id="set-nav" aria-label="설정 목차">
+        <button type="button" data-sec="video" class="is-on">영상</button>
+        <button type="button" data-sec="stream">송출</button>
+        <button type="button" data-sec="record">녹화</button>
+        <button type="button" data-sec="keys">소리·단축키</button>
+        <button type="button" data-sec="auto">자동화</button>
+        <button type="button" data-sec="library">장면 묶음·프로필</button>
+        <button type="button" data-sec="about">정보</button>
+      </nav>
+
+      <div class="settings scroll" id="set-body">
+        <!-- 영상 -->
+        <section class="panel" data-sec="video">
+          <h2>영상</h2>
+          <div class="grid2">
+            <label class="field"><span>방송 화면 크기</span>
+              <select id="set-canvas"></select></label>
+            <label class="field"><span>초당 장수(fps)</span>
+              <select id="set-fps"></select></label>
+          </div>
+          <label class="check"><input id="set-vertical" type="checkbox"> 세로 화면(9:16)도 함께 출력</label>
+          <p class="hint">크기나 fps 를 바꾸려면 녹화와 송출을 먼저 멈춰야 합니다.</p>
+        </section>
+
+        <!-- 송출 -->
+        <section class="panel" data-sec="stream" hidden>
+          <h2>송출 인코더</h2>
+          <div class="grid2">
+            <label class="field"><span>인코더</span>
+              <select id="set-stream-enc"></select></label>
+            <label class="field"><span>전송 방식</span>
+              <select id="set-stream-rate"></select></label>
+            <label class="field" id="f-stream-vb"><span>기본 영상 비트레이트(kbps)</span>
+              <input id="set-stream-vb" type="number" min="500" max="51000" step="100"></label>
+            <label class="field" id="f-vertical-vb"><span>세로 영상 비트레이트(kbps)</span>
+              <input id="set-vertical-vb" type="number" min="500" max="51000" step="100" placeholder="기본과 동일"></label>
+            <label class="field" id="f-stream-cqp" hidden><span>품질 값 (1~51, 작을수록 좋고 용량이 큼)</span>
+              <input id="set-stream-cqp" type="number" min="1" max="51" step="1"></label>
+            <label class="field"><span>소리 비트레이트(kbps)</span>
+              <select id="set-stream-ab"></select></label>
+            <label class="field"><span>키프레임 간격(초)</span>
+              <input id="set-stream-keyint" type="number" min="1" max="10" step="1"></label>
+            <label class="field"><span>속도와 화질</span>
+              <select id="set-stream-speed"></select></label>
+            <label class="field"><span>출력 크기</span>
+              <select id="set-stream-height"></select></label>
+            <label class="field"><span>송출에 쓸 소리 트랙</span>
+              <select id="set-stream-track"></select></label>
+          </div>
+          <label class="check" id="f-hw"><input id="set-hw" type="checkbox"> 인코더가 '자동'일 때 그래픽 카드 인코더를 먼저 쓰기</label>
+          <p class="hint">방송 플랫폼은 대부분 고정 비트레이트(CBR)와 키프레임 간격 2초를 권합니다. 품질 고정(CQP)은 비트레이트가 들쭉날쭉해 송출보다 녹화에 어울립니다.</p>
+        </section>
+        <section class="panel" data-sec="stream" hidden>
+          <h2>송출 지연</h2>
+          <label class="field"><span>지연 시간(초, 0 = 쓰지 않음)</span>
+            <input id="set-stream-delay" type="number" min="0" max="1800" step="1"></label>
+          <p class="hint">시청자에게 정한 시간만큼 늦게 내보냅니다. 송출을 시작하면 그 시간 동안 '대기'로 보이다가 나갑니다.</p>
+        </section>
+
+        <!-- 녹화 -->
+        <section class="panel" data-sec="record" hidden>
+          <h2>녹화 파일</h2>
+          <label class="field"><span>저장 폴더</span>
+            <input id="set-rec-dir" type="text" spellcheck="false"></label>
+          <div class="row row-gap">
+            <button class="btn" id="set-rec-browse" type="button">폴더 고르기</button>
+            <button class="btn" id="set-rec-open" type="button">폴더 열기</button>
+          </div>
+          <div class="grid2">
+            <label class="field"><span>파일 형식</span>
+              <select id="set-rec-format"></select></label>
+            <label class="field"><span>파일 나누기 (분, 0 = 안 나눔)</span>
+              <input id="set-rec-split" type="number" min="0" max="1440" step="1"></label>
+          </div>
+          <label class="check" id="f-rec-remux"><input id="set-rec-remux" type="checkbox"> mkv 녹화가 끝나면 mp4 로도 만들기</label>
+          <p class="hint">mkv 는 녹화 중에 프로그램이 꺼져도 파일이 살아남습니다. mp4 가 필요하면 mkv 로 녹화하고 자동 변환을 켜 두세요.</p>
+        </section>
+        <section class="panel" data-sec="record" hidden>
+          <h2>녹화 인코더</h2>
+          <div class="grid2">
+            <label class="field"><span>인코더</span>
+              <select id="set-rec-enc"></select></label>
+            <label class="field"><span>전송 방식</span>
+              <select id="set-rec-rate"></select></label>
+            <label class="field" id="f-rec-vb"><span>영상 비트레이트(kbps)</span>
+              <input id="set-rec-vb" type="number" min="500" max="100000" step="500"></label>
+            <label class="field" id="f-rec-cqp" hidden><span>품질 값 (1~51, 작을수록 좋고 용량이 큼)</span>
+              <input id="set-rec-cqp" type="number" min="1" max="51" step="1"></label>
+            <label class="field"><span>속도와 화질</span>
+              <select id="set-rec-speed"></select></label>
+            <label class="field"><span>출력 크기</span>
+              <select id="set-rec-height"></select></label>
+          </div>
+          <div class="field"><span>녹음할 소리 트랙</span>
+            <div class="tracks" id="set-rec-tracks"></div></div>
+          <p class="hint">소스마다 어느 트랙으로 내보낼지는 방송 화면 믹서의 ⚙ 에서 고릅니다. 트랙을 나눠 녹음하면 편집할 때 마이크와 게임 소리를 따로 다룰 수 있습니다.</p>
+        </section>
+        <section class="panel" data-sec="record" hidden>
+          <h2>다시보기</h2>
+          <label class="field"><span>다시보기 길이 (초)</span>
+            <input id="set-replay" type="number" min="5" max="120" step="1"></label>
+          <p class="hint">기본 화면의 최근 5~120초를 최대 256MB까지 보관합니다. 클립은 녹화 폴더에 MKV로 저장합니다. 변경한 값은 다음에 다시보기를 켤 때 적용됩니다.</p>
+        </section>
+        <section class="panel" data-sec="record" hidden>
+          <h2>녹화 파일 바꾸기</h2>
+          <p class="hint row-gap">이미 녹화한 mkv·flv·mov 파일을 화질 그대로 mp4 로 바꿉니다. 바로 실행되며 '설정 저장'과는 상관없습니다.</p>
+          <button class="btn" id="remux-run" type="button">녹화 파일 mp4 로 바꾸기</button>
+          <p class="msg" id="remux-msg" role="status" aria-live="polite"></p>
+        </section>
+
+        <!-- 소리·단축키 -->
+        <section class="panel" data-sec="keys" hidden>
+          <h2>눌러서 말하기</h2>
+          <div class="hotkeys">
+            <span>누르는 동안만 마이크가 나가는 키</span>
+            <span id="ptt-slot"></span>
+          </div>
+          <p class="hint">칸을 누른 뒤 키를 누릅니다. 글자 키 하나만 눌러도 됩니다. 어느 소리에 쓸지는 방송 화면 믹서의 ⚙ 에서 '눌러서 말하기'를 켜세요.</p>
+        </section>
+        <section class="panel" data-sec="keys" hidden>
+          <h2>단축키</h2>
+          <p class="hint">칸을 누른 뒤 원하는 키 조합을 누릅니다. Esc 를 누르면 비웁니다. 다른 프로그램을 쓰는 중에도 동작합니다.</p>
+          <div class="hotkeys" id="hotkeys"></div>
+        </section>
+
+        <!-- 자동화 -->
+        <section class="panel" data-sec="auto" hidden>
+          <h2>자동 장면 전환</h2>
+          <label class="check"><input id="auto-on" type="checkbox"> 앞에 있는 창에 따라 장면을 알아서 바꾸기</label>
+          <p class="hint row-gap">위에서부터 차례로 보며, 창 제목(또는 프로그램 파일 이름)에 적은 글자가 들어 있으면 그 장면으로 바꿉니다.</p>
+          <div id="auto-rules"></div>
+          <button class="btn row-gap" id="auto-add" type="button">규칙 추가</button>
+          <div class="field"><span>맞는 규칙이 없을 때</span>
+            <div id="auto-fallback-slot"></div></div>
+        </section>
+        <section class="panel" data-sec="auto" hidden>
+          <h2>프로그램 동작</h2>
+          <label class="check"><input id="set-tray" type="checkbox"> 창을 최소화하면 트레이(시계 옆)로 숨기기</label>
+        </section>
+
+        <!-- 장면 묶음·프로필 -->
+        <section class="panel" data-sec="library" hidden>
+          <h2>장면 묶음</h2>
+          <p class="hint row-gap">장면과 소스를 통째로 담은 묶음입니다. 여러 개를 만들어 방송 종류마다 바꿔 쓸 수 있습니다. 바꿀 때마다 자동으로 저장되며, 여기서 고르면 바로 바뀝니다.</p>
+          <label class="field"><span>지금 쓰는 장면 묶음</span>
+            <select id="col-select"></select></label>
+          <div class="row row-gap">
+            <button class="btn" id="col-new" type="button">새로 만들기</button>
+            <button class="btn" id="col-copy" type="button">복사</button>
+            <button class="btn" id="col-rename" type="button">이름 바꾸기</button>
+            <button class="btn btn-danger" id="col-remove" type="button">다른 묶음 지우기</button>
+          </div>
+          <div class="sep"></div>
+          <div class="row">
+            <button class="btn" id="col-export" type="button">파일로 내보내기</button>
+            <button class="btn" id="col-import" type="button">파일에서 불러오기</button>
+            <button class="btn" id="col-import-obs" type="button">OBS 장면 묶음 가져오기</button>
+          </div>
+        </section>
+        <section class="panel" data-sec="library" hidden>
+          <h2>프로필</h2>
+          <p class="hint row-gap">이 설정 화면의 값(영상, 인코더, 단축키 등)을 통째로 담은 묶음입니다. 여기서 고르면 바로 바뀝니다.</p>
+          <label class="field"><span>지금 쓰는 프로필</span>
+            <select id="profile-select"></select></label>
+          <div class="row">
+            <button class="btn" id="profile-new" type="button">지금 설정으로 새로 만들기</button>
+            <button class="btn btn-danger" id="profile-remove" type="button">다른 프로필 지우기</button>
+          </div>
+        </section>
+
+        <!-- 정보 -->
+        <section class="panel" data-sec="about" hidden>
+          <h2>정보</h2>
+          <p class="hint row-gap" id="about"></p>
+          <label class="check"><input id="set-update" type="checkbox"> 프로그램을 켤 때 새 버전이 있는지 확인하기</label>
+          <button class="btn" id="update-run" type="button">새 버전 확인</button>
+          <p class="msg" id="update-msg" role="status" aria-live="polite"></p>
+        </section>
+
+        <div class="savebar">
+          <p class="msg" id="set-msg" role="status" aria-live="polite"></p>
+          <button class="btn btn-key" id="set-save" type="button">설정 저장</button>
         </div>
-        <label class="check"><input id="set-vertical" type="checkbox"> 세로 화면(9:16)도 함께 출력</label>
-        <p class="hint">크기나 fps 를 바꾸려면 녹화와 송출을 먼저 멈춰야 합니다.</p>
-      </section>
-
-      <section class="panel">
-        <h2>송출</h2>
-        <div class="grid2">
-          <label class="field"><span>영상 비트레이트(kbps)</span>
-            <input id="set-stream-vb" type="number" min="500" max="51000" step="100"></label>
-          <label class="field"><span>소리 비트레이트(kbps)</span>
-            <select id="set-stream-ab"><option>96</option><option>128</option><option>160</option><option>192</option><option>320</option></select></label>
-        </div>
-        <label class="check"><input id="set-hw" type="checkbox"> 그래픽 카드 인코더를 먼저 쓰기</label>
-      </section>
-
-      <section class="panel">
-        <h2>녹화</h2>
-        <label class="field"><span>저장 폴더</span>
-          <input id="set-rec-dir" type="text" spellcheck="false"></label>
-        <div class="row row-gap">
-          <button class="btn" id="set-rec-browse" type="button">폴더 고르기</button>
-          <button class="btn" id="set-rec-open" type="button">폴더 열기</button>
-        </div>
-        <div class="grid2">
-          <label class="field"><span>파일 형식</span>
-            <select id="set-rec-format"></select></label>
-          <label class="field"><span>영상 비트레이트(kbps)</span>
-            <input id="set-rec-vb" type="number" min="500" max="100000" step="500"></label>
-        </div>
-      </section>
-
-      <section class="panel">
-        <h2>단축키</h2>
-        <p class="hint">칸을 누른 뒤 원하는 키 조합을 누릅니다. Esc 를 누르면 비웁니다. 다른 프로그램을 쓰는 중에도 동작합니다.</p>
-        <div class="hotkeys" id="hotkeys"></div>
-      </section>
-
-      <section class="panel">
-        <h2>장면 묶음</h2>
-        <p class="hint">장면과 소스는 바꿀 때마다 자동으로 저장됩니다.</p>
-        <div class="row">
-          <button class="btn" id="col-export" type="button">파일로 내보내기</button>
-          <button class="btn" id="col-import" type="button">파일에서 불러오기</button>
-          <button class="btn" id="col-import-obs" type="button">OBS 장면 묶음 가져오기</button>
-        </div>
-      </section>
-
-      <section class="panel">
-        <h2>정보</h2>
-        <p class="hint" id="about"></p>
-      </section>
-
-      <div class="savebar">
-        <p class="msg" id="set-msg" role="status" aria-live="polite"></p>
-        <button class="btn btn-key" id="set-save" type="button">설정 저장</button>
       </div>
     </div>
   </main>

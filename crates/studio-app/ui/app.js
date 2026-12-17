@@ -1,22 +1,30 @@
 // 화면과 엔진을 잇는다. 엔진 명령은 Rust(src/main.rs)에 있다.
 import { $, el, invoke, listen } from "./api.js";
-import { ask, choose, closeModal, confirmBox, isModalOpen, onModalChange, openModal } from "./dialogs.js";
+import { ask, choose, confirmBox, isModalOpen, onModalChange, openModal } from "./dialogs.js";
 import { createPropsForm } from "./forms.js";
 import { initEdit, isDragging, refreshBox, selectedId, setBox } from "./edit.js";
 import { YUKKE_OVERLAYS, yukkeUrl } from "./yukke.js";
-
-const state = {
-  snap: null,
-  targets: [],
-  prefs: null,
-  page: "live",
-  drawer: null, // { uuid, tab, form, filter }
-  starting: false,
-  yukke: false,
-};
+import { clock, inspectBroadcast, outputStatus } from "./broadcast.js";
+import { icon } from "./icons.js";
+import { app, state, transitionKinds } from "./shared.js";
+import { addSceneSource, createMediaBar, initEditing, renderTools, screenshot } from "./editing.js";
+import { audioExtras, initOutputs, renderOutputs, syncAutoScene } from "./outputs.js";
+import { initSettings, openSettings } from "./settings.js";
+import { initPlatforms, openPlatforms, renderViewers } from "./platforms.js";
+import { initDecor, openDecor, renderDecor } from "./decor.js";
 
 const preview = $("preview");
 const wrap = preview.parentElement;
+const monitor = $("monitor");
+const theme = $("theme");
+function setTheme(dark) {
+  document.documentElement.classList.toggle("dark", dark);
+  theme.setAttribute("aria-pressed", String(dark));
+  theme.textContent = dark ? "라이트 모드" : "다크 모드";
+  localStorage.setItem("theme", dark ? "dark" : "light");
+}
+setTheme(localStorage.getItem("theme") === "dark");
+theme.onclick = () => setTheme(!document.documentElement.classList.contains("dark"));
 
 // ── 알림 줄 ──────────────────────────────────────────────────────────
 
@@ -50,30 +58,42 @@ function canvas() {
 
 // 방송 화면 비율을 지키면서 남는 자리에 가장 크게 넣는다.
 function fitPreview() {
-  const box = wrap.getBoundingClientRect();
+  if (state.page !== "live" || isModalOpen()) return;
+  fitSurface(preview, canvas());
+  const s = state.snap;
+  if (s && !$("monitor-screen").hidden) {
+    fitSurface(monitor, s.program != null ? canvas() : s.layout === "vertical" ? s.video : s.vertical);
+  } else if (rects.has(monitor)) {
+    rects.delete(monitor);
+    invoke("set_preview_rect", { monitor: true, x: 0, y: 0, width: 0, height: 0 }).catch(fail);
+  }
+}
+
+function fitSurface(node, { width, height }) {
+  const box = node.parentElement.getBoundingClientRect();
   if (box.width < 2 || box.height < 2) return;
-  const { width, height } = canvas();
   const k = Math.min(box.width / width, box.height / height);
-  preview.style.setProperty("--pw", `${Math.floor(width * k)}px`);
-  preview.style.setProperty("--ph", `${Math.floor(height * k)}px`);
-  syncPreview();
+  node.style.setProperty("--pw", Math.floor(width * k) + "px");
+  node.style.setProperty("--ph", Math.floor(height * k) + "px");
+  syncPreview(node);
 }
 
 // 미리보기 자리를 엔진에 알린다. 엔진은 실제 화소 단위를 쓴다.
-let lastRect = "";
-function syncPreview(force = false) {
-  const r = preview.getBoundingClientRect();
+const rects = new Map();
+function syncPreview(node) {
+  const r = node.getBoundingClientRect();
   const s = window.devicePixelRatio || 1;
   const rect = {
+    monitor: node === monitor,
     x: Math.round(r.left * s),
     y: Math.round(r.top * s),
     width: Math.round(r.width * s),
     height: Math.round(r.height * s),
   };
   const sig = JSON.stringify(rect);
-  if ((!force && sig === lastRect) || rect.width === 0 || rect.height === 0) return;
-  lastRect = sig;
-  invoke("set_preview_rect", rect).catch(fail);
+  if (sig === rects.get(node) || !rect.width || !rect.height) return;
+  rects.set(node, sig);
+  invoke("set_preview_rect", rect).catch(e => { rects.delete(node); fail(e); });
 }
 
 // 팝업이 떠 있거나 다른 화면을 볼 때는 미리보기 창을 숨긴다.
@@ -85,16 +105,23 @@ function syncVisibility() {
 }
 
 new ResizeObserver(fitPreview).observe(wrap);
+new ResizeObserver(fitPreview).observe(monitor.parentElement);
 window.addEventListener("resize", fitPreview);
 onModalChange(syncVisibility);
 
 // ── 그리기 ───────────────────────────────────────────────────────────
 
 function apply(snap) {
-  const sizeChanged = !state.snap || JSON.stringify(canvas()) !== JSON.stringify(canvasOf(snap));
+  const sizeChanged = !state.snap || JSON.stringify(canvas()) !== JSON.stringify(canvasOf(snap))
+    || state.snap.layout !== snap.layout || state.snap.program !== snap.program || !!state.snap.vertical !== !!snap.vertical;
   state.snap = snap;
   render();
   if (sizeChanged) fitPreview();
+  if (snap.saved_clip) {
+    const dir = snap.saved_clip.replace(/[\\/][^\\/]*$/, "");
+    say("클립 저장 완료 · " + snap.saved_clip.slice(dir.length + 1), false,
+      { label: "폴더 열기", run: () => invoke("open_folder", { path: dir }).catch(fail) });
+  }
   if (snap.notice) say(snap.notice, true);
 }
 
@@ -102,26 +129,85 @@ function canvasOf(s) {
   return s.layout === "vertical" && s.vertical ? s.vertical : s.video;
 }
 
+const history = [];
+let lastSample = -Infinity;
+function renderStage(s) {
+  const studio = s.program != null;
+  const dual = !studio && !!s.vertical && state.dual;
+  const next = studio && s.current !== s.program;
+  $("studio").setAttribute("aria-pressed", String(studio));
+  $("dual").hidden = studio || !s.vertical;
+  $("dual").setAttribute("aria-pressed", String(dual));
+  $("monitor-screen").hidden = !studio && !dual;
+  $("screens").className = "screens" + (studio ? " studio" : dual ? " dual " + s.layout : "");
+  $("edit-badge").textContent = studio ? (next ? "대기" : "출력과 동일") : "편집";
+  $("edit-name").textContent = s.scenes[s.current] + (s.vertical ? s.layout === "vertical" ? " · 세로" : " · 기본" : "");
+  $("monitor-badge").textContent = studio ? "출력" : s.layout === "vertical" ? "기본" : "세로";
+  $("monitor-name").textContent = s.scenes[s.program ?? s.current];
+  $("stage-tip").textContent = studio ? next ? "공유 소스와 믹서는 즉시 반영" : "현재 편집이 출력에 반영됩니다" : "장면 선택 시 바로 전환";
+  $("take").hidden = !studio;
+  $("take").disabled = !next;
+  const status = outputStatus(s, state.targets);
+  $("health").textContent = status;
+  $("health").classList.toggle("warn", s.streaming && status !== "송출 중");
+  $("video-rate").textContent = s.stats.fps.toFixed(1) + " fps" + (s.streaming ? " · " + s.stats.kbps.toLocaleString() + " kbps" : "");
+  $("dropped").textContent = s.streaming ? "손실 " + s.stats.dropped + " 프레임" : "";
+  $("dropped").classList.toggle("warn", s.stats.dropped > 0);
+  $("trend").hidden = !s.streaming;
+  const now = performance.now();
+  if (!s.streaming) { history.length = 0; lastSample = -Infinity; }
+  else if (now - lastSample >= 900) {
+    lastSample = now;
+    history.push([now, s.stats.kbps]);
+    while (history[0][0] < now - 60000) history.shift();
+    const peak = Math.max(1, ...history.map(p => p[1]));
+    $("rate-line").setAttribute("points", history.map(([t, rate]) =>
+      (120 - (now - t) / 500) + "," + (22 - rate / peak * 20)).join(" "));
+  }
+}
+
+$("studio").onclick = () => call("studio_mode", { on: state.snap.program == null }).then(afterSelection);
+$("dual").onclick = () => {
+  state.dual = !state.dual;
+  localStorage.setItem("dual", state.dual ? "on" : "off");
+  renderStage(state.snap);
+  fitPreview();
+};
+$("take").onclick = () => call("take_scene").then(afterSelection);
+
 function render() {
   const s = state.snap;
+  renderStage(s);
   $("engine-info").textContent = `OBS 엔진 ${s.obs_version}`;
   const size = canvas();
   $("chip-video").textContent = `${size.width}×${size.height} · ${s.video.fps}fps`;
 
-  const active = s.recording || s.streaming;
-  $("chip-stats").hidden = !active;
-  if (active) {
-    const parts = [`${s.stats.fps.toFixed(0)}fps`];
-    if (s.streaming) parts.push(`${s.stats.kbps.toLocaleString()}kbps`);
-    if (s.stats.dropped > 0) parts.push(`끊긴 장면 ${s.stats.dropped}`);
-    $("chip-stats").textContent = parts.join(" · ");
-  }
   $("chip-rec").hidden = !s.recording;
+  $("chip-rec").textContent = (s.dual_recording ? "동시 녹화 " : s.record_layout === "vertical" ? "세로 녹화 " : "녹화 ") + clock(s.record_seconds);
   $("chip-live").hidden = !s.streaming;
-  const reconnecting = s.live.some((l) => l.state === "reconnecting");
-  $("chip-live").textContent = reconnecting ? "다시 연결 중…" : "● 송출 중";
+  $("chip-live").textContent = outputStatus(s, state.targets) + " " + clock(s.stream_seconds);
+  $("rec-layout").hidden = !s.vertical;
+  if (!s.vertical || s.recording) $("rec-layout").value = s.dual_recording ? "both" : s.record_layout || "main";
+  const replay = !!s.replay_seconds;
+  for (const [id, active, text] of [
+    ["btn-camera", s.camera_active, s.camera_active ? "가상 카메라 중지" : "가상 카메라 시작"],
+    ["btn-replay", replay, replay ? "다시보기 끄기" : "다시보기 켜기"],
+  ]) {
+    const node = $(id);
+    node.classList.toggle("is-on", active);
+    node.setAttribute("aria-pressed", String(active));
+    node.disabled = state.outputBusy || (id === "btn-replay" && s.saving_clip);
+    node.textContent = text;
+  }
+  $("btn-clip").disabled = !replay || state.outputBusy || s.saving_clip;
+  $("btn-clip").textContent = s.saving_clip ? "저장 중…" : "클립 저장";
+  $("btn-clip").title = replay ? "최근 최대 " + s.replay_seconds + "초 클립 저장" : "다시보기를 켠 후 저장할 수 있습니다.";
+  $("rec-layout").disabled = s.recording || state.recordingBusy;
+  $("btn-add-target").disabled = s.streaming || state.starting;
+  $("inspect").disabled = s.streaming || state.starting;
 
   const btnRec = $("btn-rec");
+  btnRec.disabled = state.recordingBusy;
   btnRec.textContent = s.recording ? "녹화 중지" : "녹화 시작";
   btnRec.classList.toggle("is-on", s.recording);
   const btnLive = $("btn-live");
@@ -142,44 +228,95 @@ function render() {
 
   const one = s.selected !== 0;
   for (const id of ["item-props", "item-filters", "item-up", "item-down", "item-remove"]) $(id).disabled = !one;
-  $("scene-remove").disabled = s.scenes.length <= 1;
+  $("scene-remove").disabled = s.scenes.length <= 1 || s.program === s.current;
+
+  // 새 모듈이 맡은 곳. 단추의 켜짐·꺼짐과 글자만 고치고 입력칸은 다시 만들지 않는다.
+  renderTools(s);
+  renderOutputs(s);
+  renderViewers(s);
+  renderDecor(s);
 }
 
+let sceneSignature = "";
 function renderScenes() {
   const s = state.snap;
+  const signature = JSON.stringify([s.scenes, s.current, s.program]);
+  if (signature === sceneSignature) return;
+  sceneSignature = signature;
   $("scenes").replaceChildren(
     ...s.scenes.map((name, idx) =>
       el("li", {
         class: idx === s.current ? "is-on" : "",
+        tabIndex: 0, role: "button", "aria-pressed": String(idx === s.current),
+        onkeydown: e => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.currentTarget.click();
+          }
+        },
         onclick: () => idx !== state.snap.current && call("scene_select", { idx }).then(afterSelection),
         ondblclick: () => renameScene(idx),
-      }, el("span", { class: "name", text: name })),
+      }, el("span", { class: "name", text: name }),
+      idx === s.program ? el("b", { class: "program-tag", text: "출력" }) : null),
     ),
   );
 }
 
+let itemSignature = "";
+// 펼쳐 둔 묶음(항목 id). Snapshot 이 다시 와도 접히지 않게 따로 기억한다.
+const openGroups = new Set();
+
 function renderItems() {
   const s = state.snap;
-  $("items").replaceChildren(
-    ...s.items.map((it) =>
-      el("li", {
-        class: it.id === s.selected ? "is-on" : "",
-        onclick: () => selectItem(it.id),
-        ondblclick: () => openDrawer(it.uuid),
-      },
-        el("button", {
-          class: `mini${it.visible ? "" : " is-off"}`, type: "button", text: "👁", title: it.visible ? "숨기기" : "보이기",
-          onclick: (e) => { e.stopPropagation(); call("item_visible", { id: it.id, on: !it.visible }); },
-        }),
-        el("button", {
-          class: `mini${it.locked ? "" : " is-off"}`, type: "button", text: "🔒", title: it.locked ? "잠금 풀기" : "잠그기(미리보기에서 안 잡힘)",
-          onclick: (e) => { e.stopPropagation(); call("item_locked", { id: it.id, on: !it.locked }).then(refreshBox); },
-        }),
-        el("span", { class: "name", text: it.name, title: it.name }),
-      ),
-    ),
-  );
+  const signature = JSON.stringify([s.current, s.layout, s.selected, s.items, [...openGroups]]);
+  if (signature === itemSignature) return;
+  itemSignature = signature;
+  $("items").replaceChildren(...s.items.flatMap(itemRows));
   if (!s.items.length) $("items").append(el("li", { class: "sub", text: "소스가 없습니다. ＋ 를 눌러 추가하세요." }));
+}
+
+// 항목 한 줄. 묶음이면 접고 펴는 단추가 붙고, 펼쳐 두었으면 안에 든 소스가 아래에 이어진다.
+function itemRows(it) {
+  const s = state.snap;
+  const open = !!it.group && openGroups.has(it.id);
+  const row = el("li", {
+    class: it.id === s.selected ? "is-on" : "",
+    onclick: () => selectItem(it.id),
+    ondblclick: () => openDrawer(it.uuid),
+  },
+    it.group
+      ? el("button", {
+        class: "mini", type: "button", title: open ? "묶음 접기" : "묶음 펼치기", "aria-expanded": String(open),
+        onclick: (e) => {
+          e.stopPropagation();
+          if (open) openGroups.delete(it.id);
+          else openGroups.add(it.id);
+          renderItems();
+        },
+      }, icon(open ? "chevDown" : "chevRight"))
+      : null,
+    el("button", {
+      class: `mini${it.visible ? "" : " is-off"}`, type: "button", title: it.visible ? "숨기기" : "보이기",
+      onclick: (e) => { e.stopPropagation(); call("item_visible", { id: it.id, on: !it.visible }); },
+    }, icon(it.visible ? "eye" : "hidden")),
+    el("button", {
+      class: `mini${it.locked ? "" : " is-off"}`, type: "button", title: it.locked ? "잠금 풀기" : "잠그기(미리보기에서 안 잡힘)",
+      onclick: (e) => { e.stopPropagation(); call("item_locked", { id: it.id, on: !it.locked }).then(refreshBox); },
+    }, icon(it.locked ? "locked" : "unlocked")),
+    el("span", { class: "name", text: it.name, title: it.name }),
+    it.group ? el("span", { class: "sub", text: `묶음 ${it.children?.length ?? 0}` }) : null,
+  );
+  if (!open) return [row];
+  const kids = (it.children ?? []).map((child) =>
+    el("li", { class: "child", title: "두 번 누르면 설정을 엽니다", ondblclick: () => openDrawer(child.uuid) },
+      el("button", {
+        class: `mini${child.visible ? "" : " is-off"}`, type: "button", title: child.visible ? "숨기기" : "보이기",
+        onclick: (e) => { e.stopPropagation(); call("child_visible", { group: it.id, id: child.id, on: !child.visible }); },
+      }, icon(child.visible ? "eye" : "hidden")),
+      el("span", { class: "name", text: child.name, title: child.name }),
+    ));
+  if (!kids.length) kids.push(el("li", { class: "child sub", text: "묶음이 비어 있습니다." }));
+  return [row, ...kids];
 }
 
 // 믹서는 슬라이더를 끄는 중에 다시 만들면 손에서 빠진다. 목록이 같으면 값만 고친다.
@@ -195,7 +332,7 @@ function renderMixer() {
     $("mixer").replaceChildren(
       ...audio.map((a) => {
         const bar = el("i");
-        meters.set(a.uuid, { bar, shown: -100 });
+        meters.set(a.uuid, { bar, shown: -100, since: performance.now(), signal: -Infinity, peak: -Infinity });
         const db = el("span", { class: "db", "data-db": a.uuid });
         return el("li", { "data-uuid": a.uuid },
           el("span", { class: "name", text: a.name, title: a.name }),
@@ -228,8 +365,9 @@ function renderMixer() {
     const db = $("mixer").querySelector(`[data-db="${a.uuid}"]`);
     if (db && document.activeElement !== slider) db.textContent = dbText(a.db);
     const mute = $("mixer").querySelector(`[data-mute="${a.uuid}"]`);
-    if (mute) {
-      mute.textContent = a.muted ? "🔇" : "🔊";
+    if (mute && mute.dataset.muted !== String(a.muted)) {
+      mute.dataset.muted = String(a.muted);
+      mute.replaceChildren(icon(a.muted ? "muted" : "volume"));
       mute.title = a.muted ? "소리 켜기" : "소리 끄기";
       mute.classList.toggle("is-off", a.muted);
     }
@@ -248,18 +386,21 @@ function renderTargets() {
     ...state.targets.map((t) => {
       const live = stateOf(t.id);
       const status = live
-        ? el("span", { class: `state ${live.state === "live" ? "is-live" : "is-bad"}`, text: live.state === "live" ? `${live.kbps.toLocaleString()}k` : "다시 연결" })
+        ? live.state === "waiting"
+          ? el("span", { class: "state", text: "지연 대기", title: "송출 지연 시간만큼 기다린 뒤 나갑니다" })
+          : el("span", { class: `state ${live.state === "live" ? "is-live" : "is-bad"}`, text: live.state === "live" ? `${live.kbps.toLocaleString()}k` : "다시 연결" })
+        : s.streaming && t.enabled ? el("span", { class: "state is-bad", text: "연결 실패" })
         : !t.has_key ? el("span", { class: "state is-bad", text: "키 없음" }) : null;
-      return el("li", { onclick: () => editTarget(t) },
+      return el("li", { onclick: () => !s.streaming && !state.starting && editTarget(t) },
         el("input", {
-          type: "checkbox", checked: t.enabled, disabled: s.streaming, title: "이 대상으로 송출",
+          type: "checkbox", checked: t.enabled, disabled: s.streaming || state.starting, title: "이 대상으로 송출",
           onclick: (e) => e.stopPropagation(),
           onchange: async (e) => {
             state.targets = await invoke("target_enable", { id: t.id, on: e.target.checked });
             renderTargets();
           },
         }),
-        el("span", { class: "name", text: t.name, title: t.server }),
+        el("span", { class: "name", text: t.name, title: t.name }),
         s.vertical ? el("span", { class: "sub", text: t.layout === "vertical" ? "세로" : "가로" }) : null,
         status,
       );
@@ -298,6 +439,17 @@ $("scene-remove").addEventListener("click", async () => {
 // 장면이나 화면 방향이 바뀌면 고른 것이 풀린다.
 function afterSelection() {
   setBox(null);
+  syncDrawerToSelection();
+}
+
+// 실행 취소·붙여넣기처럼 엔진이 고른 것을 바꿨을 수 있을 때 네모를 다시 읽는다.
+async function reselect() {
+  const id = state.snap?.selected ?? 0;
+  try {
+    setBox(id ? await invoke("item_box", { id }) : null);
+  } catch {
+    setBox(null);
+  }
   syncDrawerToSelection();
 }
 
@@ -341,8 +493,11 @@ async function addSource(kind, name = "", settings = firstSettings(kind)) {
 
 $("item-add").addEventListener("click", async () => {
   const kinds = await invoke("source_kinds");
-  const picked = await choose("소스 추가", kinds);
+  // 다른 장면을 통째로 소스처럼 넣는 것은 종류가 아니라 따로 고르는 흐름이다.
+  const scene = { id: "__scene", name: "다른 장면", hint: "장면 안에 장면 넣기" };
+  const picked = await choose("소스 추가", state.snap.scenes.length > 1 ? [...kinds, scene] : kinds);
   if (!picked) return;
+  if (picked.id === scene.id) return addSceneSource();
   const uuid = await addSource(picked.id);
   if (uuid) openDrawer(uuid);
 });
@@ -402,9 +557,17 @@ initEdit({
 
 // ── 소스 설정 칸 ─────────────────────────────────────────────────────
 
-function sourceName(uuid) {
+// 장면 항목, 묶음 안의 소스, 믹서의 소리 소스 가운데서 찾는다.
+function findSource(uuid) {
   const s = state.snap;
-  return s.items.find((x) => x.uuid === uuid)?.name ?? s.audio.find((x) => x.uuid === uuid)?.name ?? "소스";
+  return s.items.find((x) => x.uuid === uuid)
+    ?? s.items.flatMap((x) => x.children ?? []).find((x) => x.uuid === uuid)
+    ?? s.audio.find((x) => x.uuid === uuid)
+    ?? null;
+}
+
+function sourceName(uuid) {
+  return findSource(uuid)?.name ?? "소스";
 }
 
 function openDrawer(uuid, tab = "props") {
@@ -422,6 +585,8 @@ function closeDrawer() {
   state.drawer = null;
   $("drawer").hidden = true;
   $("drawer").parentElement.classList.remove("has-drawer");
+  // 비워야 재생 단추 줄의 1초 갱신이 멈춘다.
+  $("drawer-body").replaceChildren();
   fitPreview();
 }
 
@@ -431,8 +596,7 @@ function syncDrawerToSelection() {
   const s = state.snap;
   const it = itemById(s.selected);
   if (it && it.uuid !== state.drawer.uuid) return openDrawer(it.uuid, state.drawer.tab);
-  const alive = s.items.some((x) => x.uuid === state.drawer.uuid) || s.audio.some((x) => x.uuid === state.drawer.uuid);
-  if (!alive) closeDrawer();
+  if (!findSource(state.drawer.uuid)) closeDrawer();
 }
 
 async function drawDrawer() {
@@ -459,6 +623,19 @@ async function drawDrawer() {
       );
       select.value = String(audio.monitoring);
       extra.push(el("label", { class: "field" }, el("span", { text: "내 스피커로 듣기" }), select));
+      const sync = el("input", {
+        type: "number", min: -950, max: 20000, step: 1, value: audio.sync_ms,
+        onchange: async () => {
+          if (!sync.value || !sync.reportValidity() ||
+              !await call("audio_sync", { uuid: d.uuid, ms: Number(sync.value) })) {
+            sync.value = state.snap.audio.find(a => a.uuid === d.uuid)?.sync_ms ?? 0;
+          }
+        },
+      });
+      extra.push(el("label", { class: "field" }, el("span", { text: "오디오 싱크 보정 (ms)" }), sync,
+        el("small", { class: "hint", text: " 양수로 늦추고 음수로 앞당깁니다." })));
+      // 좌우 균형, 모노, 트랙, 눌러서 말하기
+      extra.push(...audioExtras(d.uuid, audio));
       if (audio.global) {
         extra.push(el("button", {
           class: "btn btn-danger row-gap", type: "button", text: "이 소리 장치 삭제",
@@ -472,7 +649,8 @@ async function drawDrawer() {
       }
       extra.push(el("div", { class: "sep" }));
     }
-    body.replaceChildren(...extra, d.form.node);
+    // 영상·음악 파일 소스면 맨 위에 재생 단추 줄이 나온다(조작할 수 없는 소스면 스스로 숨는다).
+    body.replaceChildren(createMediaBar(d.uuid), ...extra, d.form.node);
     return;
   }
 
@@ -564,6 +742,7 @@ $("audio-add").addEventListener("click", async () => {
 });
 
 // 소리 크기 표시. 올라갈 때는 바로, 내려갈 때는 천천히.
+let lastMeterRead = 0;
 setInterval(async () => {
   if (state.page !== "live" || document.hidden || !meters.size) return;
   let levels;
@@ -572,13 +751,23 @@ setInterval(async () => {
   } catch {
     return;
   }
+  const now = performance.now();
   for (const [uuid, m] of meters) {
     const db = levels[uuid] ?? -100;
+    if (now - lastMeterRead > 1000) m.since = now;
+    if (db > -60) m.signal = now;
+    if (db >= -0.5) m.peak = now;
+    const hot = now - m.peak < 2000;
+    m.bar.parentElement.classList.toggle("hot", hot);
     m.shown = Math.max(db, m.shown - 2.5);
     const width = m.bar.parentElement.clientWidth;
-    if (width) m.bar.style.backgroundSize = `${width}px 100%`;
+    if (width && m.width !== width) {
+      m.width = width;
+      m.bar.style.backgroundSize = `${width}px 100%`;
+    }
     m.bar.style.width = `${Math.max(0, Math.min(100, ((m.shown + 60) / 60) * 100))}%`;
   }
+  lastMeterRead = now;
 }, 70);
 
 // ── 송출 대상 ────────────────────────────────────────────────────────
@@ -596,6 +785,27 @@ function editTarget(target = null) {
   const s = state.snap;
   const platform = el("select", {}, PLATFORMS.map((p) => el("option", { value: p.id, text: p.name })));
   const hint = el("p", { class: "note", text: PLATFORMS[0].hint });
+  const center = el("button", { class: "link", type: "button", text: "TikTok LIVE 센터 열기 ↗", hidden: true,
+    onclick: () => invoke("tiktok_center").catch(fail) });
+  const login = el("button", { class: "link", type: "button", text: "TikTok 로그인 확인 ↗", hidden: true,
+    onclick: async () => {
+      login.disabled = true;
+      loginNote.textContent = "브라우저에서 로그인 결과를 기다리는 중입니다.";
+      try {
+        await invoke("tiktok_login");
+        loginNote.textContent = "계정 인증 확인 완료. 방송을 시작하려면 LIVE 센터의 서버 주소와 키가 필요합니다.";
+      } catch (err) {
+        loginNote.textContent = String(err);
+      } finally {
+        login.disabled = false;
+      }
+    } });
+  const loginNote = el("p", { class: "note", role: "status", hidden: true });
+  let loginAvailable = false;
+  if (!target) invoke("tiktok_login_available").then(ready => {
+    loginAvailable = ready;
+    login.hidden = !ready || center.hidden;
+  }).catch(() => {}); // Optional component. The existing LIVE Center path stays available.
   const name = el("input", { type: "text", value: target?.name ?? "", spellcheck: false });
   const server = el("input", { type: "text", value: target?.server ?? "", spellcheck: false, placeholder: "rtmp://…" });
   const key = el("input", { type: "password", value: "", autocomplete: "off", placeholder: target?.has_key ? "저장된 키를 그대로 씁니다. 바꿀 때만 입력" : "스트림 키" });
@@ -609,15 +819,23 @@ function editTarget(target = null) {
   platform.addEventListener("change", () => {
     const p = PLATFORMS.find((x) => x.id === platform.value);
     hint.textContent = p.hint;
+    center.hidden = p.id !== "tiktok";
+    login.hidden = !loginAvailable || center.hidden;
+    loginNote.hidden = center.hidden;
+    if (p.id === "tiktok" && s.vertical) layout.value = "vertical";
     if (p.id !== "custom") {
+      server.value = p.server;
+      key.value = "";
       if (!name.value.trim() || PLATFORMS.some((x) => x.name === name.value.trim())) name.value = p.name;
-      if (p.server) server.value = p.server;
     }
   });
 
   const body = el("div", {},
     target ? null : el("label", { class: "field" }, el("span", { text: "플랫폼" }), platform),
     target ? null : hint,
+    target ? null : center,
+    target ? null : login,
+    target ? null : loginNote,
     el("label", { class: "field" }, el("span", { text: "이름" }), name),
     el("label", { class: "field" }, el("span", { text: "서버 주소" }), server),
     el("label", { class: "field" }, el("span", { text: "스트림 키" }), key),
@@ -664,13 +882,47 @@ $("btn-add-target").addEventListener("click", () => editTarget());
 
 // ── 송출과 녹화 ──────────────────────────────────────────────────────
 
+function checkBeforeLive() {
+  const now = performance.now();
+  const signals = new Map([...meters].map(([uuid, m]) => [uuid, {
+    silent: now - lastMeterRead < 1000 && now - Math.max(m.since, m.signal) >= 5000,
+    hot: now - m.peak < 5000,
+  }]));
+  const report = inspectBroadcast(state.snap, state.targets, state.prefs, signals);
+  const body = el("div", { class: "checklist" },
+    el("h3", { text: "출력 장면 · " + report.scene }),
+    ...report.destinations.map(d => el("div", { class: "check-dest" },
+      el("strong", { text: d.name }), el("span", { text: d.host }),
+      el("b", { text: d.size + " · " + d.kbps.toLocaleString() + " kbps" }))),
+    el("p", { class: "note", text: "설정 기준 총 업로드 약 " + (report.kbps / 1000).toFixed(2) + " Mbps · " + state.snap.video.fps + " fps" }),
+    ...report.errors.map(text => el("p", { class: "check-error", text })),
+    ...report.warnings.map(text => el("p", { class: "check-warn", text })),
+    el("p", { class: "hint", text: "이 단계에서는 서버에 연결하지 않습니다. 소스의 실제 영상과 믹서 신호를 확인하세요." }),
+  );
+  return new Promise(resolve => {
+    let accepted = false;
+    const buttons = [{ label: "돌아가기" }];
+    if (!report.errors.length) buttons.push({
+      label: report.destinations.length + "곳에 송출 시작", key: true, run: () => { accepted = true; },
+    });
+    openModal({ title: "송출 전 확인", body, buttons, onClose: () => resolve(accepted) });
+  });
+}
+
 async function toggleStream() {
-  if (state.starting) return;
+  if (state.starting || isModalOpen() || !state.snap) return;
   if (state.snap.streaming) {
+    if (!(await confirmBox("송출 중지", "연결된 모든 대상의 송출을 중지할까요? 녹화는 계속됩니다.", "송출 중지"))) return;
+    if (!state.snap.streaming) return;
+    state.starting = true;
+    $("btn-live").disabled = true;
     say("송출을 멈추는 중…");
     if (await call("stream_stop")) say("송출을 멈췄습니다.");
+    state.starting = false;
+    render();
     return;
   }
+  if (!(await checkBeforeLive())) return;
   state.starting = true;
   render();
   say("서버에 연결하는 중…");
@@ -688,28 +940,73 @@ async function toggleStream() {
   }
 }
 
-async function toggleRecord() {
+// `force` 는 출력 타이머가 쓴다. 팝업이 떠 있어도 녹화를 멈춰야 하기 때문이다.
+async function toggleRecord(force = false) {
+  if (state.recordingBusy || (!force && isModalOpen()) || !state.snap) return;
+  state.recordingBusy = true;
+  try {
+    render();
+    await recordAction();
+  } finally {
+    state.recordingBusy = false;
+    render();
+  }
+}
+
+async function recordAction() {
   if (state.snap.recording) {
     try {
+      const both = state.snap.dual_recording;
       const stopped = await invoke("record_stop");
       apply(stopped.snap);
       const dir = stopped.path.replace(/[\\/][^\\/]*$/, "");
-      say(`녹화를 저장했습니다: ${stopped.path}`, false, { label: "폴더 열기", run: () => invoke("open_folder", { path: dir }).catch(fail) });
+      say(both ? "가로·세로 녹화 파일 2개를 저장했습니다." : "녹화 저장 완료 · " + stopped.path, false, { label: "폴더 열기", run: () => invoke("open_folder", { path: dir }).catch(fail) });
     } catch (e) {
       fail(e);
     }
     return;
   }
-  if (await call("record_start")) say("녹화를 시작했습니다.");
+  const mode = $("rec-layout").value;
+  const both = mode === "both";
+  if (await call("record_start", { layout: both ? "main" : mode, both })) {
+    say(both ? "가로·세로를 두 파일로 녹화합니다." : (mode === "vertical" ? "세로" : "기본") + " 화면 녹화를 시작했습니다.");
+  }
 }
 
+async function extraOutput(cmd) {
+  if (!state.snap || state.outputBusy || isModalOpen()) return;
+  state.outputBusy = true;
+  render();
+  try {
+    if (cmd === "replay_save") {
+      if (!state.snap.replay_seconds) return say("다시보기를 먼저 켜세요.", true);
+      if (await call(cmd) && state.snap.saving_clip) say("최근 영상을 저장하고 있습니다.");
+      return;
+    }
+    const camera = cmd === "camera_toggle";
+    const enabled = !(camera ? state.snap.camera_active : state.snap.replay_seconds);
+    if (await call(cmd, { enabled })) {
+      if (camera) say(enabled ? "기본 화면 전송 중 · 다른 앱에서 OBS Virtual Camera를 선택하세요. 소리는 따로 설정하세요." : "가상 카메라를 중지했습니다.");
+      else say(enabled ? "기본 화면의 최근 " + state.snap.replay_seconds + "초를 보관합니다." : "다시보기 버퍼를 비웠습니다.");
+    }
+  } finally {
+    state.outputBusy = false;
+    render();
+  }
+}
+
+$("btn-replay").onclick = () => extraOutput("replay_toggle");
+$("btn-clip").onclick = () => extraOutput("replay_save");
+$("btn-camera").onclick = () => extraOutput("camera_toggle");
+
 $("btn-live").addEventListener("click", toggleStream);
-$("btn-rec").addEventListener("click", toggleRecord);
+$("inspect").addEventListener("click", toggleStream);
+$("btn-rec").addEventListener("click", () => toggleRecord());
 
 // ── 장면 전환 ────────────────────────────────────────────────────────
 
 async function initTransition() {
-  const kinds = await invoke("transition_kinds");
+  const kinds = await transitionKinds();
   $("transition-kind").replaceChildren(...kinds.map((k) => el("option", { value: k.id, text: k.name })));
   transitionReady = true;
   const send = () => call("transition_set", { kind: $("transition-kind").value, ms: Math.max(0, Math.round(Number($("transition-ms").value) || 0)) });
@@ -737,183 +1034,91 @@ $("btn-yukke").addEventListener("click", async () => {
   await addSource("browser_source", `유케 ${picked.name}`, { url: yukkeUrl(picked.overlay), width, height });
 });
 
-// ── 설정 화면 ────────────────────────────────────────────────────────
-
-const CANVASES = [[1920, 1080], [1280, 720], [2560, 1440], [3840, 2160], [1080, 1920]];
-const HOTKEY_ACTIONS = [
-  ["toggle_stream", "송출 시작 / 중지"],
-  ["toggle_record", "녹화 시작 / 중지"],
-  ...Array.from({ length: 6 }, (_, i) => [`scene_${i + 1}`, `장면 ${i + 1}(으)로 바꾸기`]),
-];
-
-function setSay(text, isError = false) {
-  $("set-msg").textContent = text;
-  $("set-msg").classList.toggle("is-error", isError);
-}
-
-// 누른 키를 "Ctrl+Shift+F9" 꼴로 적는다. 조합 키만 누른 상태면 null.
-function comboOf(e) {
-  let key = null;
-  if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3);
-  else if (/^Digit\d$/.test(e.code)) key = e.code.slice(5);
-  else if (/^Numpad\d$/.test(e.code)) key = `Num${e.code.slice(6)}`;
-  else if (/^F\d{1,2}$/.test(e.code)) key = e.code;
-  else if (["Space", "PageUp", "PageDown", "End", "Home", "Insert", "Delete"].includes(e.code)) key = e.code;
-  if (!key) return null;
-  const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
-  if (!mods.length && !/^F\d/.test(key)) return null;
-  return [...mods, key].join("+");
-}
-
-function fillSettings() {
-  const p = state.prefs;
-  const sizes = CANVASES.some(([w, h]) => w === p.video.width && h === p.video.height) ? CANVASES : [...CANVASES, [p.video.width, p.video.height]];
-  $("set-canvas").replaceChildren(...sizes.map(([w, h]) => el("option", { value: `${w}x${h}`, text: `${w} × ${h}${h > w ? " (세로)" : ""}` })));
-  $("set-canvas").value = `${p.video.width}x${p.video.height}`;
-  $("set-fps").value = String(p.video.fps);
-  if ($("set-fps").value !== String(p.video.fps)) {
-    $("set-fps").append(el("option", { text: String(p.video.fps) }));
-    $("set-fps").value = String(p.video.fps);
-  }
-  $("set-vertical").checked = p.vertical;
-  $("set-stream-vb").value = p.stream_video_kbps;
-  $("set-stream-ab").value = String(p.stream_audio_kbps);
-  $("set-hw").checked = p.prefer_hardware;
-  $("set-rec-dir").value = p.record_dir;
-  $("set-rec-format").replaceChildren(...["mp4", "mkv", "mov", "flv"].map((f) => el("option", { value: f, text: f })));
-  $("set-rec-format").value = p.record_format;
-  $("set-rec-vb").value = p.record_video_kbps;
-
-  $("hotkeys").replaceChildren(
-    ...HOTKEY_ACTIONS.flatMap(([action, label]) => [
-      el("span", { text: label }),
-      el("input", {
-        type: "text", readOnly: true, value: p.hotkeys[action] ?? "", placeholder: "없음", "data-action": action,
-        onkeydown: (e) => {
-          e.preventDefault();
-          if (e.key === "Escape" || e.key === "Backspace") {
-            e.target.value = "";
-            return;
-          }
-          const combo = comboOf(e);
-          if (combo) e.target.value = combo;
-        },
-      }),
-    ]),
-  );
-  $("about").textContent = `HooK Live 0.1.0 · OBS 엔진(libobs) ${state.snap?.obs_version ?? ""} · GPL-3.0 자유 소프트웨어입니다. 소스 코드와 라이선스 전문은 프로그램 폴더의 COPYING 과 THIRD-PARTY 파일을 보세요.`;
-}
-
-async function saveSettings() {
-  const [width, height] = $("set-canvas").value.split("x").map(Number);
-  const hotkeys = {};
-  for (const input of $("hotkeys").querySelectorAll("input")) {
-    if (input.value) hotkeys[input.dataset.action] = input.value;
-  }
-  const prefs = {
-    ...state.prefs,
-    video: { width, height, fps: Number($("set-fps").value) },
-    vertical: $("set-vertical").checked,
-    stream_video_kbps: Math.round(Number($("set-stream-vb").value) || 6000),
-    stream_audio_kbps: Number($("set-stream-ab").value),
-    prefer_hardware: $("set-hw").checked,
-    record_dir: $("set-rec-dir").value,
-    record_format: $("set-rec-format").value,
-    record_video_kbps: Math.round(Number($("set-rec-vb").value) || 12000),
-    hotkeys,
-  };
-  try {
-    const saved = await invoke("prefs_save", { prefs });
-    state.prefs = saved.prefs;
-    apply(saved.snap);
-    fillSettings();
-    if (saved.failed_hotkeys.length) {
-      const names = saved.failed_hotkeys.map((a) => HOTKEY_ACTIONS.find(([id]) => id === a)?.[1] ?? a);
-      setSay(`저장했습니다. 다만 이 단축키는 다른 프로그램이 쓰고 있어 잡지 못했습니다: ${names.join(", ")}`, true);
-    } else {
-      setSay("저장했습니다.");
-    }
-  } catch (e) {
-    setSay(String(e), true);
-  }
-}
-
-$("set-save").addEventListener("click", saveSettings);
-$("set-rec-browse").addEventListener("click", async () => {
-  const picked = await invoke("pick_folder", { title: "녹화 파일을 저장할 폴더" });
-  if (picked) $("set-rec-dir").value = picked;
-});
-$("set-rec-open").addEventListener("click", () => invoke("open_folder", { path: $("set-rec-dir").value }).catch((e) => setSay(String(e), true)));
-
-const JSON_FILTER = "장면 묶음 (*.json);;모든 파일 (*.*)";
-
-$("col-export").addEventListener("click", async () => {
-  const path = await invoke("pick_file", { filter: JSON_FILTER, save: true, name: "HooK Live 장면.json", dir: null });
-  if (!path) return;
-  try {
-    await invoke("collection_export", { path });
-    setSay(`내보냈습니다: ${path}`);
-  } catch (e) {
-    setSay(String(e), true);
-  }
-});
-
-async function importCollection(dir) {
-  const path = await invoke("pick_file", { filter: JSON_FILTER, save: false, name: "", dir });
-  if (!path) return;
-  setSay("불러오는 중…");
-  try {
-    apply(await invoke("collection_import", { path }));
-    setBox(null);
-    closeDrawer();
-    setSay(`불러왔습니다. 장면 ${state.snap.scenes.length}개.`);
-  } catch (e) {
-    setSay(String(e), true);
-  }
-}
-
-// 파일 창은 Windows 창이라 미리보기를 가릴 필요가 없지만, 그 앞의 확인 팝업은 웹 요소다.
-$("col-import").addEventListener("click", async () => {
-  if (await confirmBox("장면 묶음 불러오기", "지금 있는 장면과 소스를 모두 지우고 파일의 것으로 바꿉니다. 필요하면 먼저 '파일로 내보내기'로 보관하세요.", "불러오기")) importCollection(null);
-});
-$("col-import-obs").addEventListener("click", async () => {
-  if (!(await confirmBox("OBS 장면 묶음 가져오기", "지금 있는 장면과 소스를 모두 지우고 OBS 의 장면 모음으로 바꿉니다. OBS 전용 플러그인으로 만든 소스는 빠질 수 있습니다.", "가져오기"))) return;
-  importCollection(await invoke("obs_scenes_dir"));
-});
-
 // ── 화면 전환, 단축키 ────────────────────────────────────────────────
 
-for (const b of document.querySelectorAll(".rail-item")) {
-  b.addEventListener("click", () => {
-    state.page = b.dataset.page;
-    for (const x of document.querySelectorAll(".rail-item")) x.classList.toggle("is-on", x === b);
-    $("page-live").hidden = state.page !== "live";
-    $("page-settings").hidden = state.page !== "settings";
-    if (state.page === "settings") {
-      setSay("");
-      invoke("prefs_get").then((prefs) => {
-        state.prefs = prefs;
-        fillSettings();
-      }).catch((e) => setSay(String(e), true));
-    }
-    syncVisibility();
-  });
+// 왼쪽 메뉴의 화면으로 간다. 화면 요소의 id 는 `page-<이름>` 이다.
+// (다크 모드 단추도 .rail-item 이라 data-page 가 있는 것만 고른다.)
+function showPage(name) {
+  state.page = name;
+  for (const x of document.querySelectorAll(".rail-item[data-page]")) x.classList.toggle("is-on", x.dataset.page === name);
+  for (const page of document.querySelectorAll("main.page")) page.hidden = page.id !== `page-${name}`;
+  if (name === "settings") openSettings();
+  else if (name === "platforms") openPlatforms();
+  else if (name === "decor") openDecor();
+  syncVisibility();
 }
 
-listen("hotkey", (e) => {
-  const action = e.payload;
+for (const b of document.querySelectorAll(".rail-item[data-page]")) {
+  b.addEventListener("click", () => showPage(b.dataset.page));
+}
+
+// 단축키 동작의 목록과 처리는 화면 몫이다. 엔진은 저장된 이름을 그대로 돌려준다.
+listen("hotkey", async (e) => {
+  const s = state.snap;
+  if (!s) return;
+  const action = String(e.payload);
+
+  // 어느 화면에 있든, 팝업이 떠 있든 바로 되는 동작
+  if (action === "screenshot") return void screenshot();
+  const scene = /^scene[:_](\d+)$/.exec(action); // 예전 이름 scene_1 도 받는다
+  if (scene) {
+    const idx = Number(scene[1]) - 1;
+    if (idx < s.scenes.length) call("scene_select", { idx }).then(afterSelection);
+    return;
+  }
+  if (action.startsWith("mute:")) {
+    const audio = s.audio.find((a) => a.uuid === action.slice(5));
+    if (audio) call("audio_mute", { uuid: audio.uuid, muted: !audio.muted });
+    return;
+  }
+  if (action.startsWith("vis:")) {
+    // 지금 장면에서 그 이름의 항목을 보이거나 숨긴다.
+    const name = action.slice(4);
+    for (const it of s.items.filter((x) => x.name === name)) {
+      await call("item_visible", { id: it.id, on: !it.visible });
+    }
+    return;
+  }
+
+  if (isModalOpen() || state.page !== "live") return;
   if (action === "toggle_stream") toggleStream();
   else if (action === "toggle_record") toggleRecord();
-  else if (action.startsWith("scene_")) {
-    const idx = Number(action.slice(6)) - 1;
-    if (idx < state.snap.scenes.length) call("scene_select", { idx }).then(afterSelection);
-  }
+  else if (["camera_toggle", "replay_toggle", "replay_save"].includes(action)) extraOutput(action);
+  else if (action === "take_scene" && !$("take").hidden && !$("take").disabled) $("take").click();
 });
+
+// ── 다른 모듈에 내주는 도우미 ────────────────────────────────────────
+
+Object.assign(app, {
+  call,
+  apply,
+  say,
+  fail,
+  render,
+  reselect,
+  afterSelection,
+  resetSelection: () => {
+    setBox(null);
+    closeDrawer();
+  },
+  showPage,
+  openDrawer,
+  addSource,
+  renderTargets,
+  toggleRecord,
+  // 설정을 저장하거나 프로필을 바꾼 뒤: 자동 장면 전환 감시를 설정에 맞춘다.
+  prefsChanged: () => syncAutoScene(),
+});
+
+// 단추 연결은 바로 한다. 엔진 상태가 필요한 것(initOutputs, initPlatforms)은 start() 에서 한다.
+initEditing();
+initSettings();
+initDecor();
 
 // ── 시작 ─────────────────────────────────────────────────────────────
 
 async function tick() {
-  if (isDragging()) return;
+  if (isDragging() || state.starting || state.recordingBusy || state.outputBusy) return;
   try {
     apply(await invoke("snapshot"));
     await refreshBox();
@@ -931,6 +1136,8 @@ async function start() {
     fitPreview();
     syncVisibility();
     probeYukke();
+    initOutputs();
+    initPlatforms();
     setInterval(tick, 1000);
     setInterval(probeYukke, 5000);
   } catch (e) {
