@@ -444,6 +444,8 @@ impl Drop for Out {
 
 /// 송출 대상 하나. 키는 기록에 남기지 않는다.
 pub struct TargetSpec {
+    /// A separate video mix. Never use the program encoder for this destination.
+    pub fixed: bool,
     pub id: String,
     pub name: String,
     pub server: String,
@@ -570,6 +572,8 @@ pub struct Outputs {
     last_clip: Option<String>,
     enc_main: Option<Encoders>,
     enc_vertical: Option<Encoders>,
+    enc_fixed: Option<Encoders>,
+    fixed_view: Option<crate::vcam::CameraView>,
     seq: u32,
     /// 간단 설정 위에 덮는 고급 설정. 시작하기 바로 전에 화면 쪽이 넣어 둔다.
     pub(crate) more: OutputMore,
@@ -655,6 +659,19 @@ impl Outputs {
         self.seq
     }
 
+    pub(crate) fn separate_active(&self) -> bool { self.fixed_view.is_some() }
+
+    pub(crate) fn show_separate(&self, scene: Option<&crate::raw::Source>) {
+        if let Some(view) = &self.fixed_view { view.show(scene); }
+    }
+
+    fn release_stream_encoders(&mut self) {
+        self.enc_main = None;
+        self.enc_vertical = None;
+        self.enc_fixed = None;
+        self.fixed_view = None;
+    }
+
     /// `vertical_video` 는 세로 캔버스의 화면. 세로 화면이 꺼져 있으면 null.
     pub fn start_stream(
         &mut self,
@@ -663,6 +680,7 @@ impl Outputs {
         vertical_video: *mut obs::video_t,
         vertical_kbps: u32,
         delay_sec: u32,
+        fixed: Option<crate::vcam::CameraView>,
     ) -> anyhow::Result<StartReport> {
         if self.streaming() {
             bail!("이미 송출 중입니다.");
@@ -671,6 +689,10 @@ impl Outputs {
             bail!("켜 둔 송출 대상이 없습니다. 송출 대상을 추가하고 서버 주소와 스트림 키를 넣어 주세요.");
         }
         for t in targets {
+            if t.fixed && (fixed.is_none() || t.layout != Layout::Main ||
+                !matches!(Protocol::parse(&t.server), Some(Protocol::Rtmp | Protocol::Rtmps))) {
+                bail!("TikTok 장면 설정과 RTMP 송출 대상을 확인하세요.");
+            }
             if Protocol::parse(&t.server).is_none() {
                 bail!("'{}' 의 서버 주소는 {ADDRESS_HELP} 가운데 하나로 시작해야 합니다.", t.name);
             }
@@ -682,9 +704,16 @@ impl Outputs {
         self.more.check_stream(targets)?;
         let ids = self.more.candidates(Role::Stream, &settings);
         let mut report = StartReport::new();
+        self.fixed_view = fixed;
         for video_id in &ids {
-            let (result, encoder_trouble) =
-                self.try_start(targets, settings, video_id, vertical_video, vertical_kbps, delay_sec)?;
+            let (result, encoder_trouble) = match
+                self.try_start(targets, settings, video_id, vertical_video, vertical_kbps, delay_sec) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.release_stream_encoders();
+                        return Err(e);
+                    }
+                };
             report = result;
             // 서버 주소나 키가 틀린 것이면 인코더를 바꿔도 소용없다.
             if self.streaming() || !encoder_trouble {
@@ -693,6 +722,7 @@ impl Outputs {
             log::warn!("{video_id} 로 송출을 시작하지 못해 다음 인코더로 다시 해 본다");
         }
         if !self.streaming() {
+            self.release_stream_encoders();
             let reason = report
                 .iter()
                 .find_map(|(_, e)| e.clone())
@@ -714,8 +744,15 @@ impl Outputs {
         let mut encoder_trouble = false;
         self.enc_main = None;
         self.enc_vertical = None;
+        self.enc_fixed = None;
         let seq = self.next_seq();
-        if targets.iter().any(|t| t.layout == Layout::Main) {
+        if let Some(view) = &self.fixed_view {
+            self.enc_fixed = Some(Encoders::create(
+                &format!("stream{seq}fixed"), video_id, &settings, settings.video_kbps,
+                view.video(), false, Role::Stream, &self.more,
+            )?);
+        }
+        if targets.iter().any(|t| !t.fixed && t.layout == Layout::Main) {
             self.enc_main = Some(Encoders::create(
                 &format!("stream{seq}"),
                 video_id,
@@ -763,6 +800,7 @@ impl Outputs {
         let mut report: StartReport = targets.iter().map(|t| (t.id.clone(), None)).collect();
         for (idx, t) in targets.iter().enumerate() {
             let enc = match t.layout {
+                Layout::Main if t.fixed => self.enc_fixed.as_ref(),
                 Layout::Main => self.enc_main.as_ref(),
                 Layout::Vertical => self.enc_vertical.as_ref(),
             }
@@ -866,8 +904,7 @@ impl Outputs {
         for live in self.live.drain(..) {
             live.out.stop(grace);
         }
-        self.enc_main = None;
-        self.enc_vertical = None;
+        self.release_stream_encoders();
         Ok(())
     }
 
@@ -1166,8 +1203,7 @@ impl Outputs {
             None => true,
         });
         if before > 0 && self.live.is_empty() {
-            self.enc_main = None;
-            self.enc_vertical = None;
+            self.release_stream_encoders();
         }
         (!gone.is_empty()).then(|| gone.join(" "))
     }

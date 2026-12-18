@@ -530,6 +530,7 @@ impl StreamlabsSession {
             return Err("Streamlabs 송출 정보가 올바르지 않습니다.".into());
         }
         self.0 = Some((std::time::Instant::now(), studio_engine::TargetSpec {
+            fixed: true,
             id: "streamlabs-session".into(),
             name: "Streamlabs".into(),
             server: server.into(),
@@ -585,7 +586,7 @@ fn handle(app: &AppHandle, state: &AppState, request: Request, mut session: Opti
                 return Err("TikTok 패널이 닫혔습니다.".into());
             }
             let spec = session.ok_or("TikTok 설정이 만료됐습니다.")?.for_panel(generation)?.take()?;
-            crate::start_stream_to(state, Some(spec)).map(drop)
+            crate::start_stream_to(state, Some((spec, crate::fixed::companions(generation)?))).map(drop)
         }
         Request::StreamStart | Request::Service { .. } if frontend::panel_generation().is_some() =>
             Err("TikTok 설정을 닫고 다시 시도하세요.".into()),
@@ -901,7 +902,7 @@ fn step(app: &AppHandle, state: &AppState, names: bool, mut session: Option<&mut
             if let Err(e) = handle(&app, &state, request, session.as_deref_mut()) {
                 if from_streamlabs {
                     log::warn!("Streamlabs 요청 실패 ({label})");
-                    let _ = app.emit("streamlabs-error", "Streamlabs에서 송출을 시작하지 못했습니다. 계정 권한과 송출 설정을 확인하세요.");
+                    let _ = app.emit("streamlabs-error", "송출 실패 · 패널을 닫고 TikTok 화면, 계정 권한과 송출 대상을 다시 확인하세요.");
                 } else {
                     log::warn!("플러그인·스크립트가 시킨 일({label})을 하지 못했다: {e}");
                 }

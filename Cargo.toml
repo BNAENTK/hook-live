@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/studio-engine", "crates/studio-app"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 # OBS(libobs)는 GPL-2.0-or-later, libobs-rs 는 GPL-3.0 이다. 묶은 결과물은 GPL-3.0 을 따른다.
 license = "GPL-3.0-or-later"

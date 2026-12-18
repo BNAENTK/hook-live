@@ -871,6 +871,9 @@ impl Engine {
     /// 바뀐 값을 적용하고, 그 결과로 달라진 설정 항목을 다시 돌려준다.
     pub fn update_source(&mut self, uuid: &str, patch: &Value) -> anyhow::Result<props::PropsDto> {
         let source = source_by_uuid(uuid)?;
+        if source.kind() == "browser_source" && ["url", "is_local_file", "local_file"].iter().any(|k| patch.get(k).is_some()) {
+            self.revoke_overlay(uuid);
+        }
         props::apply(&source, patch)?;
         Ok(props::describe(&source))
     }

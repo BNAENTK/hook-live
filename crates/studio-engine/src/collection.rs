@@ -59,6 +59,9 @@ impl Engine {
             order.push(&entry);
         }
         root.set_array("scene_order", &order);
+        let routes = Data::from_json(&serde_json::to_string(&self.routes)?)
+            .ok_or_else(|| anyhow!("TikTok 장면 설정을 저장하지 못했습니다."))?;
+        root.set_obj("hook_tiktok_scenes", &routes);
 
         let mut globals: Vec<Source> = Vec::new();
         for (key, channel) in GLOBAL_AUDIO {
@@ -185,6 +188,8 @@ impl Engine {
             }
         }
         // 전환 목록은 묶음마다 다르다. 방송 장면을 걸기 전에 되살린다.
+        self.routes = root.get_obj("hook_tiktok_scenes")
+            .and_then(|data| serde_json::from_str(&data.json()).ok()).unwrap_or_default();
         self.load_transitions(&root);
         self.apply_program(false);
         frontend::run_saves(&modules, false);
@@ -237,6 +242,7 @@ impl Engine {
 
     /// 장면과 소스를 모두 지운다.
     pub(crate) fn clear_all(&mut self) {
+        self.clear_fixed();
         frontend::forget_sources();
         self.selected = 0;
         {

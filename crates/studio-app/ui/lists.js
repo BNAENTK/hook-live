@@ -4,7 +4,7 @@
 //
 // 끌어다 놓기는 브라우저의 drag & drop 을 쓰지 않고 마우스 움직임으로 직접 한다.
 // Tauri 창은 파일을 끌어다 놓는 것을 받으려고 웹 쪽 drag & drop 을 꺼 두기 때문이다.
-import { $, el, invoke } from "./api.js";
+import { $, el, invoke, onWorkspaceEvent } from "./api.js";
 import { confirmBox } from "./dialogs.js";
 import { icon } from "./icons.js";
 import { app, state } from "./shared.js";
@@ -169,7 +169,7 @@ function clearDropMarks(list) {
   for (const node of list.querySelectorAll(".drop-before, .drop-after")) node.classList.remove("drop-before", "drop-after");
 }
 
-window.addEventListener("mousemove", (e) => {
+onWorkspaceEvent("mousemove", (e) => {
   const d = rowDrag;
   if (!d) return;
   if (!d.active) {
@@ -177,7 +177,7 @@ window.addEventListener("mousemove", (e) => {
     d.active = true;
     d.li.classList.add("is-dragging");
   }
-  const over = document.elementFromPoint(e.clientX, e.clientY)?.closest?.("li[data-key], li[data-idx]");
+  const over = d.list.ownerDocument.elementFromPoint(e.clientX, e.clientY)?.closest?.("li[data-key], li[data-idx]");
   clearDropMarks(d.list);
   d.over = null;
   if (!over || over === d.li || over.parentElement !== d.list) return;
@@ -187,7 +187,7 @@ window.addEventListener("mousemove", (e) => {
   over.classList.add(d.after ? "drop-after" : "drop-before");
 });
 
-window.addEventListener("mouseup", () => {
+onWorkspaceEvent("mouseup", () => {
   const d = rowDrag;
   rowDrag = null;
   if (!d?.active) return;
@@ -244,7 +244,7 @@ export function renderItems() {
   if (sig === itemSig) return;
   itemSig = sig;
   const list = $("items");
-  const focused = list.contains(document.activeElement) ? document.activeElement.dataset?.key : null;
+  const focused = list.contains(list.ownerDocument.activeElement) ? list.ownerDocument.activeElement.dataset?.key : null;
   list.replaceChildren(...s.items.flatMap((it) => itemRows(it, picked, s.selected)));
   if (!s.items.length) list.append(el("li", { class: "sub", text: "소스가 없습니다. ＋ 를 눌러 추가하세요." }));
   if (focused) list.querySelector(`li[data-key="${focused}"]`)?.focus({ preventScroll: true });
@@ -361,7 +361,7 @@ export function renderScenes() {
   sceneSig = sig;
   const list = $("scenes");
   list.classList.toggle("is-grid", !!studio.prefs?.scenes_grid);
-  const focused = list.contains(document.activeElement) ? document.activeElement.dataset?.idx : null;
+  const focused = list.contains(list.ownerDocument.activeElement) ? list.ownerDocument.activeElement.dataset?.idx : null;
   list.replaceChildren(
     ...s.scenes.map((name, idx) => {
       const li = el("li", {

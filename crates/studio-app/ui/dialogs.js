@@ -1,5 +1,5 @@
 // 가운데 뜨는 팝업. 열려 있는 동안 미리보기는 숨긴다(미리보기 자식 창이 웹 요소를 가리기 때문).
-import { $, el, invoke } from "./api.js";
+import { $, el, invoke, floatingPanels, onWorkspaceEvent } from "./api.js";
 
 let onChange = () => {};
 let closer = null;
@@ -21,6 +21,13 @@ export function isModalOpen() {
 export function openModal({ title, body, buttons = [], wide = false, onClose }) {
   closeModal();
   restoreFocus = document.activeElement;
+  for (const [id, panel] of floatingPanels) {
+    panel.ownerDocument.body.inert = true;
+    if (panel.ownerDocument.hasFocus()) {
+      restoreFocus = panel.ownerDocument.activeElement;
+      invoke("dock_window", { id, action: "main" }).catch(() => {});
+    }
+  }
   for (const node of document.querySelectorAll("main, nav")) node.inert = true;
   $("modal-title").textContent = title;
   $("modal").querySelector(".modal").classList.toggle("is-wide", wide);
@@ -56,6 +63,7 @@ export function openModal({ title, body, buttons = [], wide = false, onClose }) 
 export function closeModal() {
   if ($("modal").hidden) return;
   $("modal").hidden = true;
+  for (const panel of floatingPanels.values()) panel.ownerDocument.body.inert = false;
   for (const node of document.querySelectorAll("main, nav")) node.inert = false;
   restoreFocus?.focus({ preventScroll: true });
   restoreFocus = null;
@@ -77,7 +85,7 @@ document.addEventListener("keydown", (e) => {
 /** 오른쪽 단추를 누른 때. 그 직후에 여는 고르기 창은 차림표로 띄운다([`choose`]). */
 let rightClickAt = -Infinity;
 const RIGHT_CLICK_WINDOW = 500;
-document.addEventListener("contextmenu", () => void (rightClickAt = performance.now()), true);
+onWorkspaceEvent("contextmenu", () => void (rightClickAt = performance.now()), true);
 
 /** 마우스 자리에 운영체제의 차림표를 띄우고 고른 것을 돌려준다. 고르지 않고 닫으면 null. */
 async function nativeMenu(choices) {

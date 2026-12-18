@@ -16,6 +16,8 @@ mod mixer_more;
 mod output_more;
 mod platforms;
 mod settings;
+mod fixed;
+mod floating;
 mod streamlabs_panel;
 mod tiktok;
 mod update;
@@ -272,6 +274,25 @@ fn show_preview(state: State<AppState>, on: bool) -> Reply<()> {
         engine.show_preview(on);
         Ok(())
     })
+}
+
+#[tauri::command]
+fn broadcast_layout(state: State<AppState>, layout: Layout, ids: Vec<String>) -> Reply<(Snapshot, Vec<TargetView>)> {
+    let snap = with_engine(&state, |e| {
+        if e.streaming() { bail!("송출을 멈춘 뒤 방송 방향을 바꿔 주세요."); }
+        if layout == Layout::Vertical { e.set_vertical(true)?; }
+        e.set_layout(layout);
+        autosave(e, &state);
+        Ok(e.snapshot())
+    })?;
+    let targets = with_settings(&state, |s| {
+        if layout == Layout::Vertical { s.prefs.vertical = true; }
+        for t in &mut s.targets {
+            if t.enabled && !fixed::protected(t) && ids.contains(&t.id) { t.layout = layout; }
+        }
+        Ok(target_views(s))
+    })?;
+    Ok((snap, targets))
 }
 
 #[tauri::command]
@@ -566,6 +587,7 @@ fn audio_remove(state: State<AppState>, uuid: String) -> Reply<Snapshot> {
 /// 화면에 보내는 송출 대상. 키 자체는 보내지 않고 있는지만 알린다.
 #[derive(Serialize)]
 pub(crate) struct TargetView {
+    fixed: bool,
     id: String,
     name: String,
     server: String,
@@ -588,6 +610,7 @@ pub(crate) fn target_views(settings: &Settings) -> Vec<TargetView> {
         .targets
         .iter()
         .map(|t| TargetView {
+            fixed: fixed::protected(t),
             id: t.id.clone(),
             name: t.name.clone(),
             server: t.server.clone(),
@@ -715,12 +738,14 @@ fn stream_specs(saved: &[Target], session: Option<TargetSpec>) -> Reply<Vec<Targ
         } else {
             String::new()
         };
+        let fixed = fixed::protected(t);
         Ok(TargetSpec {
+            fixed,
             id: t.id.clone(),
             name: t.name.clone(),
             server: t.server.clone(),
             key,
-            layout: t.layout,
+            layout: if fixed { Layout::Main } else { t.layout },
         })
     }).collect()
 }
@@ -733,6 +758,7 @@ fn streamlabs_never_opens_another_saved_target() {
     }];
     assert!(stream_specs(&saved, None).is_err());
     let single = TargetSpec {
+        fixed: true,
         id: "streamlabs-session".into(), name: "Streamlabs".into(), server: "rtmps://example.test/live".into(),
         key: "synthetic".into(), layout: Layout::Main,
     };
@@ -742,13 +768,16 @@ fn streamlabs_never_opens_another_saved_target() {
     assert!(saved[0].key.is_empty());
 }
 
-fn start_stream_to(state: &AppState, session: Option<TargetSpec>) -> Reply<Vec<TargetResult>> {
+fn start_stream_to(state: &AppState, session: Option<(TargetSpec, Vec<Target>)>) -> Reply<Vec<TargetResult>> {
     if std::env::var_os("HOOK_LIVE_STREAMLABS_PREFLIGHT").is_some() {
         return Err("Streamlabs 연결 시험 중에는 실제 송출을 시작하지 않습니다.".into());
     }
     let (specs, encode, vertical_kbps, delay) = {
         let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
-        let specs = stream_specs(&guard.targets, session)?;
+        let specs = match session {
+            Some((spec, extra)) => fixed::session_specs(&guard.targets, spec, &extra)?,
+            None => stream_specs(&guard.targets, None)?,
+        };
         let encode = guard.prefs.stream_encode();
         (
             specs,
@@ -763,6 +792,10 @@ fn start_stream_to(state: &AppState, session: Option<TargetSpec>) -> Reply<Vec<T
         let names: HashMap<String, String> =
             specs.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
         let report = engine.start_dual_stream(&specs, encode, vertical_kbps, delay)?;
+        if specs.iter().any(|t| t.fixed) && report.iter().any(|(_, err)| err.is_some()) {
+            engine.stop_stream()?;
+            bail!("일부 대상에 연결되지 않아 동시송출을 중지했습니다. 송출 설정을 확인하세요.");
+        }
         Ok(report
             .into_iter()
             .map(|(id, error)| TargetResult {
@@ -1198,6 +1231,7 @@ fn main() {
             foreground: AtomicBool::new(false),
         })
         .setup(|app| {
+            floating::create_main(app)?;
             app.on_menu_event(context_menu::on_event);
             let state: State<AppState> = app.state();
             if let Some(main) = app.get_webview_window("main") {
@@ -1249,6 +1283,7 @@ fn main() {
         .on_window_event(|window, event| {
             // 채팅 창 같은 딸린 창은 그냥 닫힌다.
             if window.label() != "main" {
+                floating::on_event(window, event);
                 return;
             }
             let state: State<AppState> = window.state();
@@ -1275,6 +1310,7 @@ fn main() {
                         state.closing.store(false, Ordering::SeqCst);
                         return;
                     }
+                    floating::shutdown(window.app_handle());
                     streamlabs_panel::shutdown();
                     // 플러그인 독의 배치를 적어 둔다. 다음에 켤 때 그대로 되살린다.
                     compat::keep_docks(&state);
@@ -1310,12 +1346,16 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            floating::dock_window,
+            floating::dock_cursor,
+            floating::dock_positions,
             snapshot,
             levels,
             commit,
             set_preview_rect,
             show_preview,
             layout_set,
+            broadcast_layout,
             scene_add,
             scene_rename,
             scene_remove,
@@ -1370,6 +1410,9 @@ fn main() {
             compat::streamlabs_available,
             compat::streamlabs_install,
             compat::streamlabs_open,
+            fixed::source_route,
+            fixed::fixed_preview,
+            fixed::fixed_set,
             streamlabs_panel::streamlabs_panel,
             tiktok::tiktok_login,
             tiktok::tiktok_session,

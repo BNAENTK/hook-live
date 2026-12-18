@@ -22,8 +22,9 @@ import { initPlatforms, openPlatforms, renderViewers } from "./platforms.js";
 import { initDecor, openDecor, renderDecor } from "./decor.js";
 import { initUpdate } from "./update.js";
 import { bootGeneral } from "./general.js";
-import { renderChannels, openStreamlabs, finishStreamlabs } from "./connect.js";
+import { renderChannels, openStreamlabs, finishStreamlabs, openFixed, routeControl } from "./connect.js";
 import { initDocks, placeDocks } from "./docks.js";
+import { initWorkspace } from "./workspace.js";
 
 const preview = $("preview");
 const wrap = preview.parentElement;
@@ -32,7 +33,7 @@ const theme = $("theme");
 function setTheme(dark) {
   document.documentElement.classList.toggle("dark", dark);
   theme.setAttribute("aria-pressed", String(dark));
-  theme.textContent = dark ? "라이트 모드" : "다크 모드";
+  $("theme-name").textContent = dark ? "라이트 모드" : "다크 모드";
   localStorage.setItem("theme", dark ? "dark" : "light");
   // 독(Qt 창)의 색과 플러그인이 묻는 "어두운 화면인가"도 같이 바꾼다.
   invoke("theme_set", { dark }).catch(() => {});
@@ -115,7 +116,7 @@ function syncPreview(node) {
 // 팝업이 떠 있거나 다른 화면을 볼 때는 미리보기 창을 숨긴다.
 function syncVisibility() {
   // `previewOff` 는 단축키 "미리보기 끄기"로 끈 상태다(general.js).
-  const on = state.page === "live" && !isModalOpen() && !state.previewOff;
+  const on = state.page === "live" && !isModalOpen() && !state.previewOff && !$("page-live").classList.contains("placing-dock");
   $("preview-hidden").hidden = on;
   invoke("show_preview", { on }).catch(() => {});
   placeDocks();
@@ -125,6 +126,7 @@ function syncVisibility() {
 new ResizeObserver(fitPreview).observe(wrap);
 new ResizeObserver(fitPreview).observe(monitor.parentElement);
 window.addEventListener("resize", fitPreview);
+const restoreFloating = initWorkspace(fitPreview, syncVisibility, fail);
 onModalChange(syncVisibility);
 
 // ── 그리기 ───────────────────────────────────────────────────────────
@@ -151,6 +153,7 @@ function canvasOf(s) {
 const history = [];
 let lastSample = -Infinity;
 function renderStage(s) {
+  $("page-live").classList.toggle("output-active", !!(s.streaming || s.recording || state.starting));
   const studio = s.program != null;
   const dual = !studio && !!s.vertical && state.dual;
   const next = studio && s.current !== s.program;
@@ -159,6 +162,9 @@ function renderStage(s) {
   $("dual").setAttribute("aria-pressed", String(dual));
   $("monitor-screen").hidden = !studio && !dual;
   $("screens").className = "screens" + (studio ? " studio" : dual ? " dual " + s.layout : "");
+  const tools = $("screens").querySelector(".view-tools");
+  const wideLabel = $(dual && s.layout === "vertical" ? "monitor-name" : "edit-name").parentElement;
+  if (tools && tools.parentElement !== wideLabel) wideLabel.append(tools);
   $("edit-badge").textContent = studio ? (next ? "대기" : "출력과 동일") : "편집";
   $("edit-name").textContent = s.scenes[s.current] + (s.vertical ? s.layout === "vertical" ? " · 세로" : " · 기본" : "");
   $("monitor-badge").textContent = studio ? "출력" : s.layout === "vertical" ? "기본" : "세로";
@@ -168,7 +174,7 @@ function renderStage(s) {
   $("take").disabled = !next;
   const status = outputStatus(s, state.targets);
   $("health").textContent = status;
-  $("health").classList.toggle("warn", s.streaming && !["송출 중", "Streamlabs 송출 중"].includes(status));
+  $("health").classList.toggle("warn", s.streaming && !status.endsWith("송출 중"));
   $("video-rate").textContent = s.stats.fps.toFixed(1) + " fps" + (s.streaming ? " · " + s.stats.kbps.toLocaleString() + " kbps" : "");
   $("dropped").textContent = s.streaming ? "손실 " + s.stats.dropped + " 프레임" : "";
   $("dropped").classList.toggle("warn", s.stats.dropped > 0);
@@ -250,6 +256,13 @@ function render() {
   $("btn-camera-out").textContent = cameraLabel();
 
   $("layout-seg").hidden = !s.vertical;
+  const regular = state.targets.filter(t => t.enabled && !t.fixed);
+  for (const b of $("broadcast-layout").querySelectorAll("button")) {
+    const active = regular.length ? regular.every(t => t.layout === b.dataset.layout) : s.layout === b.dataset.layout;
+    b.classList.toggle("is-on", active);
+    b.setAttribute("aria-pressed", String(active));
+    b.disabled = s.streaming || state.starting || changingLayout;
+  }
   for (const b of $("layout-seg").querySelectorAll("button")) b.classList.toggle("is-on", b.dataset.layout === s.layout);
   for (const b of $("arrange").querySelectorAll("[data-how]")) b.disabled = !s.selected;
 
@@ -276,13 +289,19 @@ function renderTargets() {
   renderChannels();
   const stateOf = (id) => s.live.find((l) => l.id === id);
   const session = streamlabsOutput(s);
+  syncRoute(s);
+  const fixed = s.fixed_sources?.map(x => x.name).join(" · ");
+  $("fixed-screen").disabled = !!state.starting;
+  $("fixed-screen").title = fixed ? "TikTok 출력 · " + fixed : "TikTok에 표시할 소스와 동시송출 채널 선택";
+  const vertical = s.fixed_size && s.fixed_size.height > s.fixed_size.width;
+  $("fixed-label").textContent = fixed ? (vertical ? "세로 · " : "가로 · ") + fixed : session ? "검은 화면" : "표시 설정 ›";
   $("targets-empty").hidden = state.targets.length > 0 || !!session;
   $("targets-empty").textContent = state.streamlabs
-    ? "틱톡을 누르면 여기서 계정을 연결하고 스트림 키 없이 방송을 준비할 수 있습니다."
+    ? "위쪽 틱톡에서 계정을 연결하면 키 없이 송출할 수 있습니다."
     : "위에서 방송할 플랫폼을 선택하세요. ＋로 서버 주소와 스트림 키를 직접 넣을 수 있습니다.";
   $("targets").replaceChildren(
     ...(session ? [el("li", {},
-      el("span", { class: "name", text: "Streamlabs" }),
+      el("span", { class: "name", text: "TikTok · " + (fixed ? "장면 연동" : "검은 화면") }),
       el("span", { class: "state " + (session.state === "live" ? "is-live" : ""), text:
         session.state === "live" ? session.kbps.toLocaleString() + "k" :
         session.state === "waiting" ? "지연 대기" : "다시 연결" }))] : []),
@@ -297,7 +316,7 @@ function renderTargets() {
         : t.needs_key && !t.has_key ? el("span", { class: "state is-bad", text: "키 없음" }) : null;
       return el("li", { onclick: () => !s.streaming && !state.starting && editTarget(t) },
         el("input", {
-          type: "checkbox", checked: !session && t.enabled, disabled: s.streaming || state.starting, title: "이 대상으로 송출",
+          type: "checkbox", checked: s.streaming ? !!live : t.enabled, disabled: s.streaming || state.starting, title: "이 대상으로 송출",
           onclick: (e) => e.stopPropagation(),
           onchange: async (e) => {
             state.targets = await invoke("target_enable", { id: t.id, on: e.target.checked });
@@ -305,7 +324,8 @@ function renderTargets() {
           },
         }),
         el("span", { class: "name", text: t.name, title: t.name }),
-        s.vertical ? el("span", { class: "sub", text: t.layout === "vertical" ? "세로" : "가로" }) : null,
+        t.fixed ? el("span", { class: "sub", text: fixed ? "장면 연동" : "설정 필요" }) :
+          s.vertical ? el("span", { class: "sub", text: t.layout === "vertical" ? "세로" : "가로" }) : null,
         status,
       );
     }),
@@ -418,6 +438,28 @@ for (const b of $("arrange").querySelectorAll("[data-how]")) {
   });
 }
 
+let changingLayout = false;
+for (const b of $("broadcast-layout").querySelectorAll("button")) {
+  b.addEventListener("click", async () => {
+    if (changingLayout || state.snap.streaming || isModalOpen()) return;
+    const layout = b.dataset.layout;
+    const changed = state.targets.filter(t => t.enabled && !t.fixed && t.layout !== layout);
+    if (changed.length && !await confirmBox(b.textContent,
+      changed.map(t => t.name).join(", ") + "의 송출 방향을 바꿀까요? TikTok 방향은 따로 유지됩니다.", "방향 변경")) return;
+    changingLayout = true;
+    render();
+    try {
+      const [snap, targets] = await invoke("broadcast_layout", { layout, ids: changed.map(t => t.id) });
+      state.targets = targets;
+      state.prefs.vertical = !!snap.vertical;
+      if (!snap.recording) $("rec-layout").value = layout;
+      apply(snap);
+      afterSelection();
+      say(b.textContent + " · TikTok 방향은 ‘TikTok 화면 분리’에서 따로 선택합니다.");
+    } catch (err) { fail(err); }
+    finally { changingLayout = false; render(); }
+  });
+}
 for (const b of $("layout-seg").querySelectorAll("button")) {
   b.addEventListener("click", () => call("layout_set", { layout: b.dataset.layout }).then(afterSelection));
 }
@@ -474,10 +516,11 @@ function sourceName(uuid) {
 }
 
 function openDrawer(uuid, tab = "props") {
+  if ($("page-live").classList.contains("focus-preview")) $("focus-preview").click();
   state.drawer?.form?.flush();
   state.drawer = { uuid, tab, form: null, filter: null };
   $("drawer").hidden = false;
-  $("drawer").parentElement.classList.add("has-drawer");
+  $("page-live").querySelector(".work").classList.add("has-drawer");
   drawDrawer();
   fitPreview();
 }
@@ -487,7 +530,7 @@ function closeDrawer() {
   state.drawer.form?.flush();
   state.drawer = null;
   $("drawer").hidden = true;
-  $("drawer").parentElement.classList.remove("has-drawer");
+  $("page-live").querySelector(".work").classList.remove("has-drawer");
   // 비워야 재생 단추 줄의 1초 갱신이 멈춘다.
   $("drawer-body").replaceChildren();
   fitPreview();
@@ -502,6 +545,16 @@ function syncDrawerToSelection() {
   const it = itemById(s.selected);
   if (it && it.uuid !== state.drawer.uuid) return openDrawer(it.uuid, state.drawer.tab);
   if (!findSource(state.drawer.uuid)) closeDrawer();
+}
+
+function syncRoute(s) {
+  const d = state.drawer;
+  if (!d?.routeBox || !d.routeBox.isConnected) return;
+  const route = s.source_routes?.find(r => r.uuid === d.uuid);
+  const key = JSON.stringify([s.route_id, route]);
+  if (d.routeKey === key) return;
+  d.routeKey = key;
+  d.routeBox.replaceChildren(...(route ? [routeControl(route, s.route_id, null, true)] : []));
 }
 
 async function drawDrawer() {
@@ -557,7 +610,10 @@ async function drawDrawer() {
     }
     // 영상·음악 파일 소스면 맨 위에 재생 단추 줄이 나온다(조작할 수 없는 소스면 스스로 숨는다).
     // 맨 아래에는 기본값으로 되돌리기, 디인터레이스, 이 소스만 스크린샷이 붙는다(editmore.js).
-    body.replaceChildren(createMediaBar(d.uuid), ...extra, d.form.node, propsExtras(d));
+    d.routeBox = el("div", { class: "route-box" });
+    d.routeKey = null;
+    body.replaceChildren(d.routeBox, createMediaBar(d.uuid), ...extra, d.form.node, propsExtras(d));
+    syncRoute(state.snap);
     return;
   }
 
@@ -682,7 +738,7 @@ function editTarget(target = null) {
     el("option", { value: "main", text: `가로 화면 (${s.video.width}×${s.video.height})` }),
     s.vertical ? el("option", { value: "vertical", text: `세로 화면 (${s.vertical.width}×${s.vertical.height})` }) : null,
   );
-  layout.value = target?.layout === "vertical" && s.vertical ? "vertical" : "main";
+  layout.value = (target?.layout ?? s.layout) === "vertical" && s.vertical ? "vertical" : "main";
   const error = el("p", { class: "msg is-error" });
   const more = targetMoreFields(target, server);
 
@@ -692,7 +748,8 @@ function editTarget(target = null) {
     el("label", { class: "field" }, el("span", { text: "서버 주소" }), server),
     el("label", { class: "field" }, el("span", { text: "스트림 키" }), key),
     el("p", { class: "hint", text: "주소의 앞머리로 보내는 방식이 정해집니다: rtmp:// · rtmps:// (스트림 키), srt:// (키 칸은 stream id, 비워도 됨), rist:// (키 칸은 암호문), https:// 는 WebRTC(WHIP, 키 칸은 토큰). https:// 주소에 .m3u8 이 들어 있으면 HLS 로 올립니다(예: https://서버/경로/master.m3u8, 유튜브 HLS 인제스트 주소)." }),
-    el("label", { class: "field" }, el("span", { text: "보낼 화면" }), layout),
+    target?.fixed ? el("p", { class: "note", text: "방송 방향과 소스는 TikTok 화면 분리에서 선택합니다." }) :
+      el("label", { class: "field" }, el("span", { text: "보낼 화면" }), layout),
     // 사용자 이름·암호와 트위치 대역폭 시험 모드(output-more.js).
     ...more.nodes,
     s.vertical ? null : el("p", { class: "hint", text: "세로 화면으로 보내려면 설정 › 영상에서 '세로 화면도 함께 출력'을 켜세요." }),
@@ -746,7 +803,7 @@ function checkBeforeLive(quiet = false, tiktok = false) {
     silent: now - lastMeterRead < 1000 && now - Math.max(m.since, m.signal) >= 5000,
     hot: now - m.peak < 5000,
   }]));
-  const targets = tiktok ? [{ name: "TikTok", layout: "main", enabled: true, streamlabs: true }] : state.targets;
+  const targets = tiktok ? [{ name: "TikTok", layout: "main", enabled: true, streamlabs: true, fixed: true }] : state.targets;
   const report = inspectBroadcast(state.snap, targets, state.prefs, signals);
   if (quiet && !report.errors.length) return Promise.resolve(true);
   const body = el("div", { class: "checklist" },
@@ -784,9 +841,11 @@ async function toggleStream(event) {
     return;
   }
   if (offerTikTok(state.streamlabs, state.targets)) {
+    if (!state.snap.fixed_sources?.length) return openFixed();
     if (event?.currentTarget === $("inspect") && !(await checkBeforeLive(false, true))) return;
     return openStreamlabs();
   }
+  if (!state.snap.fixed_sources?.length && state.targets.some(t => t.enabled && t.fixed)) return openFixed();
   if (!(await checkBeforeLive(state.general?.confirm_stream_start === false))) return;
   if (state.starting || state.snap.streaming) return;
   state.starting = true;
@@ -872,6 +931,7 @@ $("btn-camera").onclick = () => extraOutput("camera_toggle");
 $("btn-camera-out").onclick = () => openCameraOutput();
 
 $("btn-live").addEventListener("click", toggleStream);
+$("fixed-screen").addEventListener("click", () => openFixed());
 $("inspect").addEventListener("click", toggleStream);
 $("btn-rec").addEventListener("click", () => toggleRecord());
 
@@ -894,7 +954,8 @@ $("btn-yukke").addEventListener("click", async () => {
   const picked = await choose("유케 오버레이 추가", YUKKE_OVERLAYS.map((o) => ({ id: o.page, name: o.name, overlay: o })), note);
   if (!picked) return;
   const { width, height } = canvas();
-  await addSource("browser_source", `유케 ${picked.name}`, { url: yukkeUrl(picked.overlay), width, height });
+  const uuid = await addSource("browser_source", `유케 ${picked.name}`, { url: yukkeUrl(picked.overlay), width, height });
+  if (uuid) openDrawer(uuid);
 });
 
 // ── 화면 전환, 단축키 ────────────────────────────────────────────────
@@ -1031,6 +1092,7 @@ async function start() {
     initUpdate();
     bootGeneral();
     initDocks();
+    restoreFloating();
     setInterval(tick, 1000);
     setInterval(probeYukke, 5000);
   } catch (e) {

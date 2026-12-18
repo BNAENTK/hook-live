@@ -12,6 +12,8 @@ mod edit;
 mod extras;
 pub mod ffmpeg;
 mod filters;
+mod fixed;
+pub use fixed::{FixedPick, SourceRoute};
 mod fonts;
 pub mod frontend;
 pub mod geom;
@@ -167,6 +169,10 @@ pub struct Snapshot {
     pub current: usize,
     /// 스튜디오 모드에서만 현재 출력 장면을 따로 유지한다.
     pub program: Option<usize>,
+    pub fixed_size: Size,
+    pub route_id: String,
+    pub source_routes: Vec<SourceRoute>,
+    pub fixed_sources: Vec<FixedPick>,
     pub main_visible: usize,
     pub vertical_visible: usize,
     pub items: Vec<ItemDto>,
@@ -259,6 +265,8 @@ pub struct Engine {
     meters: HashMap<String, Meter>,
     levels: Arc<Levels>,
     outputs: Outputs,
+    fixed: Option<fixed::FixedScene>,
+    routes: fixed::SceneRoutes,
     video: VideoSpec,
     notice: Option<String>,
     undo: Vec<history::Point>,
@@ -355,6 +363,8 @@ impl Engine {
             meters: HashMap::new(),
             levels: Arc::new(Levels::default()),
             outputs: Outputs::default(),
+            fixed: None,
+            routes: fixed::SceneRoutes::default(),
             video,
             notice: None,
             undo: Vec::new(),
@@ -391,6 +401,7 @@ impl Engine {
         if let Some(notice) = self.outputs.sweep() {
             self.notice = Some(notice);
         }
+        self.check_fixed();
         self.sweep_projectors();
         self.tick_bgm();
         let live = self.outputs.live_states();
@@ -415,6 +426,10 @@ impl Engine {
             scenes: self.scenes.iter().map(Source::name).collect(),
             current: self.current,
             program: self.program,
+            fixed_size: self.fixed_size(),
+            route_id: self.route_id(),
+            source_routes: self.source_routes(),
+            fixed_sources: self.fixed_picks(),
             main_visible: self.scenes.get(program).map_or(0, visible),
             vertical_visible: self.vertical.as_ref().and_then(|_| self.vertical_scene(program))
                 .as_ref().map_or(0, visible),
@@ -880,6 +895,11 @@ impl Engine {
         vertical_kbps: u32,
         delay_sec: u32,
     ) -> anyhow::Result<StartReport> {
+        if self.outputs.streaming() { bail!("이미 송출 중입니다."); }
+        let fixed = if targets.iter().any(|t| t.fixed) {
+            self.check_fixed();
+            Some(self.fixed_view()?)
+        } else { None };
         let vertical_video = self
             .vertical
             .as_ref()
@@ -889,7 +909,7 @@ impl Engine {
         // 플러그인에 "곧 켠다"를 먼저 알린다. 켜지 못하면 "꺼졌다"로 짝을 맞춘다.
         frontend::about_to(0, true);
         self.outputs
-            .start_stream(targets, settings, vertical_video, vertical_kbps, delay_sec)
+            .start_stream(targets, settings, vertical_video, vertical_kbps, delay_sec, fixed)
             .inspect_err(|_| frontend::failed(0))
     }
 

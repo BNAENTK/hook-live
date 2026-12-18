@@ -1316,6 +1316,7 @@ impl Engine {
         if self.outputs.any_active() {
             bail!("송출·녹화·다시보기·가상 카메라를 모두 중지한 뒤 시험할 수 있습니다.");
         }
+        if target.fixed { bail!("고정 화면 대상은 대역폭 시험에 사용할 수 없습니다."); }
         if !matches!(Protocol::parse(&target.server), Some(Protocol::Rtmp | Protocol::Rtmps)) {
             bail!("대역폭 시험은 RTMP 대상으로만 할 수 있습니다.");
         }

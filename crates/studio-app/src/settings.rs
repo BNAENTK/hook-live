@@ -295,7 +295,7 @@ fn clean_height(height: u32) -> u32 {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Target {
     pub id: String,
     pub name: String,

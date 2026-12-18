@@ -20,15 +20,16 @@ export function inspectBroadcast(snap, targets, prefs, signals) {
     }
     // 키가 꼭 있어야 하는 것은 RTMP 뿐이다. SRT·RIST·WHIP 은 받는 쪽에 따라 비워도 된다.
     if (!t.streamlabs && t.needs_key !== false && !t.has_key) errors.push(t.name + "에 스트림 키가 없습니다.");
-    const vertical = t.layout === "vertical";
-    const video = vertical ? snap.vertical : snap.video;
+    const vertical = !t.fixed && t.layout === "vertical";
+    const video = t.fixed ? snap.fixed_size ?? snap.video : vertical ? snap.vertical : snap.video;
     if (!video) errors.push(t.name + "에 필요한 세로 화면이 꺼져 있습니다.");
-    if (video && !layouts.has(t.layout) && !(vertical ? snap.vertical_visible : snap.main_visible)) {
+    if (t.fixed && !snap.fixed_sources?.length) errors.push("출력 장면에서 TikTok에 표시할 소스를 켜 주세요.");
+    if (!t.fixed && video && !layouts.has(t.layout) && !(vertical ? snap.vertical_visible : snap.main_visible)) {
       warnings.push((vertical ? "세로" : "기본") + " 출력에 표시 중인 영상 소스가 없습니다.");
     }
-    layouts.add(t.layout);
+    if (!t.fixed) layouts.add(t.layout);
     destinations.push({
-      name: t.name, host, size: video ? video.width + "×" + video.height : "세로 꺼짐",
+      name: t.name + (t.fixed ? " · 장면 연동" : ""), host, size: video ? video.width + "×" + video.height : "세로 꺼짐",
       kbps: (vertical ? prefs.vertical_video_kbps ?? prefs.stream_video_kbps : prefs.stream_video_kbps) + prefs.stream_audio_kbps,
     });
   }
@@ -63,7 +64,7 @@ export function outputStatus(snap, targets) {
   if (snap.live.some(l => l.state === "reconnecting")) return "다시 연결 중";
   // 송출 지연을 걸어 두면 그 시간만큼 기다린 뒤에 실제로 나간다.
   if (snap.live.some(l => l.state === "waiting")) return "송출 지연 대기 중";
-  if (streamlabsOutput(snap)) return "Streamlabs 송출 중";
+  if (streamlabsOutput(snap)) return snap.live.length > 1 ? snap.live.length + "곳 동시송출 중" : "Streamlabs 송출 중";
   if (snap.live.length < targets.filter(t => t.enabled).length) return "일부 연결 실패";
   return "송출 중";
 }

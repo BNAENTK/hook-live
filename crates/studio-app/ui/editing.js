@@ -1,6 +1,6 @@
 // 방송 화면의 편집 도구: 실행 취소, 복사·붙여넣기, 정렬, 변형, 묶음, 프로젝터, 스크린샷, 영상 재생 단추.
 // 미리보기는 웹 위에 뜨는 창이라 그 위에 겹치는 메뉴는 가려진다. 그래서 전부 위쪽 바의 단추나 팝업으로 둔다.
-import { $, el, invoke, listen } from "./api.js";
+import { $, el, invoke, listen, onWorkspaceEvent } from "./api.js";
 import { confirmBox, choose, isModalOpen, openModal } from "./dialogs.js";
 import { isDragging } from "./edit.js";
 import { selection } from "./lists.js";
@@ -495,7 +495,7 @@ export function renderTools(s) {
 
 // 글자를 넣는 칸에서는 편집 단축키를 가로채지 않는다.
 function typing(target) {
-  if (!(target instanceof HTMLElement)) return false;
+  if (!target?.tagName) return false;
   if (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return true;
   return target.tagName === "INPUT" && !["range", "checkbox", "radio", "button"].includes(target.type);
 }
@@ -525,7 +525,7 @@ export function initEditing() {
 
   // 창에 포커스가 있고, 글자 입력 중이 아니고, 팝업이 없을 때만 듣는다.
   // 한글 입력 상태에서도 되도록 글자(e.key)가 아니라 자판 자리(e.code)를 본다.
-  document.addEventListener("keydown", (e) => {
+  onWorkspaceEvent("keydown", (e) => {
     if (!e.ctrlKey || e.altKey || e.metaKey) return;
     if (!state.snap || state.page !== "live" || isModalOpen() || isDragging() || typing(e.target)) return;
     if (e.code === "KeyZ") {
@@ -551,7 +551,7 @@ export function initEditing() {
       reorder({ ArrowUp: "up", ArrowDown: "down", Home: "top", End: "bottom" }[e.key]);
     } else if (e.code === "KeyC") {
       // 알림 줄의 글자를 긁어 둔 상태면 글자 복사를 그대로 둔다.
-      if (String(window.getSelection() ?? "")) return;
+      if (String(e.currentTarget.getSelection() ?? "")) return;
       e.preventDefault();
       copyItem();
     } else if (e.code === "KeyV") {

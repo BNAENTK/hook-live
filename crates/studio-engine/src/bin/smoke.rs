@@ -16,6 +16,9 @@ use studio_engine::{
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
+    if std::env::args().nth(1).as_deref() == Some("--split") {
+        return split_loopback();
+    }
     if std::env::args().nth(1).as_deref() == Some("--loopback") {
         return loopback();
     }
@@ -316,6 +319,7 @@ fn more_run(dir: &std::path::Path) -> anyhow::Result<()> {
     // 로컬 수신기가 있으면 대역폭 시험과, 네트워크 설정·인증을 먹인 송출.
     if let Some(port) = std::env::args().nth(2).and_then(|p| p.parse::<u16>().ok()).filter(|p| *p >= 1024) {
         let target = studio_engine::TargetSpec {
+            fixed: false,
             id: "local".into(),
             name: "loopback".into(),
             layout: Layout::Main,
@@ -359,6 +363,7 @@ fn loopback() -> anyhow::Result<()> {
         "width": 360, "height": 640, "color": 0xff704020u32
     })))?;
     let target = studio_engine::TargetSpec {
+        fixed: false,
         id: "local".into(), name: "loopback".into(), layout: Layout::Main,
         server: format!("rtmp://127.0.0.1:{port}/live"), key: "test".into(),
     };
@@ -370,6 +375,105 @@ fn loopback() -> anyhow::Result<()> {
     anyhow::ensure!(!engine.streaming());
     drop(engine);
     println!("Loopback output stopped");
+    Ok(())
+}
+
+// Two localhost receivers. Switch program, change permissions live, then delete the last source.
+fn split_loopback() -> anyhow::Result<()> {
+    let port: u16 = std::env::args().nth(2).ok_or_else(|| anyhow::anyhow!("missing port"))?.parse()?;
+    anyhow::ensure!((1024..65535).contains(&port));
+    let dir = std::env::temp_dir().join(format!("hook-fixed-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let mut e = Engine::start(VideoSpec { width: 640, height: 360, fps: 24 }, &dir)?;
+    let portrait_main = std::env::args().nth(3).as_deref()==Some("vertical");
+    let fixture = std::env::args().nth(4).as_deref()==Some("overlay-fixture");
+    let targets = [false, true].map(|fixed| studio_engine::TargetSpec {
+        id: fixed.to_string(), name: fixed.to_string(), layout: if !fixed && portrait_main {Layout::Vertical} else {Layout::Main}, fixed,
+        server: format!("rtmp://127.0.0.1:{}/live", port + u16::from(fixed)), key: "test".into(),
+    });
+    let enc = EncodeSettings::simple(650, 96, false);
+    let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+    let color = |rgb: u32| json!({"width":640, "height":360, "color":rgb});
+    e.add_scene("Test")?;
+    e.add_source("color_source", "Color", Some(&color(0xff0000ff)))?;
+    let red = e.items().remove(0);
+    let key = e.route_id();
+    e.set_source_route(&key, &red.uuid, false)?;
+    anyhow::ensure!(e.start_stream(&targets, enc).is_err());
+    e.set_source_route(&key, &red.uuid, true)?;
+    let path = dir.join("board.html");
+    std::fs::write(&path, "<body style='background:#00ff00!important'>LOCAL TEST BOARD</body>")?;
+    e.add_source("browser_source", "Camera", Some(&json!({
+        "width":640, "height":360, "is_local_file":true, "local_file":path, "css":""
+    })))?;
+    let web = e.items().into_iter().find(|it| it.kind == "browser_source").unwrap();
+
+    anyhow::ensure!(e.set_source_route(&key, &web.uuid, true).is_err());
+    e.set_fixed(!portrait_main)?;
+    let timer = if fixture {
+        let uuid = e.add_source("browser_source", "Local timer", Some(&json!({
+            "width":640, "height":360, "url":"http://localhost:18191/overlay/countdown?page=countdown", "css":""
+        })))?;
+        anyhow::ensure!(!e.source_routes().iter().find(|s| s.uuid == uuid).unwrap().enabled);
+        e.set_source_route(&key, &uuid, true)?;
+        Some(uuid)
+    } else {None};
+    let file = dir.join("split.json");
+    e.save_collection(&file)?;
+    e.load_collection(&file)?;
+    anyhow::ensure!(e.route_id()==key && e.snapshot().fixed_sources[0].uuid==red.uuid);
+    anyhow::ensure!(e.snapshot().fixed_size.width == if portrait_main {640} else {360});
+    if let Some(id) = &timer {
+        anyhow::ensure!(e.source_routes().iter().any(|s| s.uuid == *id && s.enabled));
+        e.set_source_route(&key, id, false)?;
+    }
+    if portrait_main {e.set_vertical(true)?;}
+    wait(2400);
+    let preview = e.fixed_preview(!portrait_main)?;
+    let center = preview.len()/2 + if portrait_main {480*2} else {270*2};
+    anyhow::ensure!(preview[center] > 200 && preview[center+1] < 30, "preview {:?}", &preview[center..center+4]);
+    let report = e.start_stream(&targets, enc)?;
+    anyhow::ensure!(report.len() == 2 && report.iter().all(|r| r.1.is_none()), "{report:?}");
+    wait(1100);
+    if let Some(id) = &timer {
+        e.set_source_route(&key, id, true)?;
+        wait(800);
+        e.set_source_route(&key, id, false)?;
+        wait(700);
+        e.set_source_route(&key, id, true)?;
+        wait(700);
+        e.update_source(id, &json!({"url":"http://localhost:18191/overlay/excel-board?page=excel"}))?;
+        wait(1000);
+        anyhow::ensure!(e.set_source_route(&key, id, true).is_err());
+        anyhow::ensure!(e.snapshot().fixed_sources.len()==1);
+    }
+    e.studio_mode(true);
+    e.add_scene("Next")?;
+    let magenta=e.add_source("color_source", "Magenta", Some(&color(0xffff00ff)))?;
+    let blue=e.add_source("color_source", "Blue", Some(&color(0xffff0000)))?;
+    let next=e.route_id();
+    anyhow::ensure!(e.set_source_route(&key,&blue,false).is_err());
+    e.set_source_route(&next,&blue,false)?;
+    anyhow::ensure!(e.snapshot().fixed_sources[0].uuid==red.uuid);
+    wait(600);
+    e.take_scene()?;
+    anyhow::ensure!(e.snapshot().fixed_sources[0].uuid==magenta);
+    wait(1300);
+    e.set_source_route(&next,&magenta,false)?;
+    anyhow::ensure!(e.snapshot().fixed_sources.is_empty());
+    wait(800);
+    e.set_source_route(&next,&magenta,true)?;
+    wait(800);
+    e.select_scene(0)?;
+    e.take_scene()?;
+    wait(900);
+    e.select_scene(0)?;
+    e.remove_item(red.id)?;
+    anyhow::ensure!(e.snapshot().fixed_sources.is_empty());
+    wait(1000);
+    e.stop_stream()?;
+    anyhow::ensure!(e.start_stream(&targets, enc).is_err());
+    println!("Split loopback stopped");
     Ok(())
 }
 

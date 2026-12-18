@@ -5,142 +5,142 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HooK Live</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="workspace.css">
+  <link rel="stylesheet" href="workspace-docks.css">
 </head>
 <body>
   <nav class="rail" aria-label="주 메뉴">
-    <div class="wordmark"><img class="rail-logo" src="logo.png" alt="">HooK Live</div>
-    <button class="rail-item is-on" type="button" data-page="live">방송</button>
-    <button class="rail-item" type="button" data-page="platforms">연동</button>
-    <button class="rail-item" type="button" data-page="decor">꾸미기</button>
-    <button class="rail-item" type="button" data-page="settings">설정</button>
-    <button class="rail-item" id="theme" type="button" aria-pressed="false">다크 모드</button>
+    <div class="wordmark"><img class="rail-logo" src="logo.png" alt="HooK Live"></div>
+    <button class="rail-item is-on" type="button" data-page="live"><span data-icon="broadcast"></span>방송</button>
+    <button class="rail-item" type="button" data-page="platforms"><span data-icon="link"></span>연동</button>
+    <button class="rail-item" type="button" data-page="decor"><span data-icon="spark"></span>꾸미기</button>
+    <button class="rail-item" type="button" data-page="settings"><span data-icon="sliders"></span>설정</button>
+    <button class="rail-item" id="theme" type="button" aria-pressed="false"><span data-icon="moon"></span><span id="theme-name">다크 모드</span></button>
     <div class="rail-foot" id="engine-info">엔진 시작 중…</div>
   </nav>
 
   <!-- 방송 화면 -->
   <main class="page" id="page-live">
     <header class="bar">
-      <h1>방송</h1>
-      <!-- 고른 소스를 미리보기 안에서 배치하는 단추들. 미리보기 위에는 메뉴를 띄울 수 없어 전부 여기 늘어놓는다. -->
-      <div class="arrange" id="arrange">
-        <div class="seg" id="layout-seg" hidden>
-          <button type="button" data-layout="main" class="is-on">가로</button>
-          <button type="button" data-layout="vertical">세로</button>
+      <h1>채널 연결</h1>
+      <div class="chan-bar" id="channel-bar" aria-label="플랫폼 연결"></div>
+      <div class="on-air-controls">
+        <button class="mini" id="inspect" type="button">송출 점검</button>
+        <div class="record-row">
+          <button class="btn" id="btn-rec" type="button">녹화 시작</button>
+          <select id="rec-layout" aria-label="녹화할 출력 화면" hidden>
+            <option value="main">기본 화면</option><option value="vertical">세로 화면</option><option value="both">가로+세로</option>
+          </select>
         </div>
-        <button class="mini" type="button" data-how="fit" title="비율을 지키며 화면 안에 맞춤">맞춤</button>
-        <button class="mini" type="button" data-how="fill" title="비율을 지키며 화면을 가득 채움">채움</button>
-        <button class="mini" type="button" data-how="stretch" title="비율 무시하고 화면에 늘림">늘림</button>
-        <button class="mini" type="button" data-how="center" title="화면 가운데로">가운데</button>
-        <button class="mini" type="button" data-how="rotate" title="90도 돌리기">회전</button>
-        <button class="mini" type="button" data-how="reset" title="위치·크기·자르기를 처음으로">초기화</button>
-        <button class="mini" type="button" id="tb-transform" data-need title="위치·크기·회전·자르기·혼합 모드를 숫자로 넣기">변형</button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button class="mini" type="button" id="tb-undo" data-icon="undo" title="실행 취소 (Ctrl+Z)" aria-label="실행 취소" disabled></button>
-        <button class="mini" type="button" id="tb-redo" data-icon="redo" title="다시 실행 (Ctrl+Y)" aria-label="다시 실행" disabled></button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button class="mini" type="button" id="tb-copy" data-need data-icon="copy" title="복사 (Ctrl+C)" aria-label="복사"></button>
-        <button class="mini" type="button" id="tb-paste" data-icon="paste" title="붙여넣기 (Ctrl+V) · 같은 소스를 함께 씁니다. Shift 를 누른 채 누르면 소스까지 새로 만듭니다." aria-label="붙여넣기"></button>
-        <button class="mini" type="button" id="tb-dup" data-need data-icon="duplicate" title="복제 (Ctrl+D)" aria-label="복제"></button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button class="mini" type="button" data-need data-align="left" data-icon="alignLeft" title="화면 왼쪽에 붙이기" aria-label="화면 왼쪽에 붙이기"></button>
-        <button class="mini" type="button" data-need data-align="hcenter" data-icon="alignHCenter" title="가로 가운데로" aria-label="가로 가운데로"></button>
-        <button class="mini" type="button" data-need data-align="right" data-icon="alignRight" title="화면 오른쪽에 붙이기" aria-label="화면 오른쪽에 붙이기"></button>
-        <button class="mini" type="button" data-need data-align="top" data-icon="alignTop" title="화면 위에 붙이기" aria-label="화면 위에 붙이기"></button>
-        <button class="mini" type="button" data-need data-align="vcenter" data-icon="alignVCenter" title="세로 가운데로" aria-label="세로 가운데로"></button>
-        <button class="mini" type="button" data-need data-align="bottom" data-icon="alignBottom" title="화면 아래에 붙이기" aria-label="화면 아래에 붙이기"></button>
-        <button class="mini" type="button" id="tb-dist-h" data-icon="distH" title="가로로 고르게 벌리기 (잠그지 않은 보이는 소스 모두)" aria-label="가로로 고르게 벌리기"></button>
-        <button class="mini" type="button" id="tb-dist-v" data-icon="distV" title="세로로 고르게 벌리기 (잠그지 않은 보이는 소스 모두)" aria-label="세로로 고르게 벌리기"></button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button class="mini" type="button" id="tb-safe" data-icon="safe" aria-pressed="false" title="안전 영역 선 보이기 / 숨기기" aria-label="안전 영역 선"></button>
-        <button class="mini" type="button" id="tb-shot" data-icon="camera" title="스크린샷 찍기" aria-label="스크린샷 찍기"></button>
-        <button class="mini" type="button" id="tb-projector" data-icon="monitor" title="프로젝터 (다른 모니터·창에 띄우기)" aria-label="프로젝터"></button>
-        <!-- OBS 의 '독' 메뉴 자리. 플러그인이 독을 맡겼을 때만 나온다. -->
-        <button class="mini" type="button" id="docks-pick" title="플러그인 독 보이기·숨기기" hidden>독</button>
-      </div>
-      <div class="chips">
-        <span class="chip" id="chip-video">–</span>
-        <span class="chip" id="chip-viewers" hidden></span>
-        <span class="chip chip-on" id="chip-rec" hidden>● 녹화 중</span>
-        <span class="chip chip-on" id="chip-live" hidden>● 송출 중</span>
+        <button class="btn btn-key" id="btn-live" type="button">송출 시작</button>
       </div>
     </header>
 
     <div class="work">
-      <section class="stage" aria-label="방송 화면">
-        <div class="stage-head">
-          <button type="button" class="mode" id="studio" aria-pressed="false" title="다음 장면을 먼저 준비하고 전환합니다">스튜디오 모드</button>
-          <button type="button" class="mode" id="dual" aria-pressed="false" hidden>두 화면 보기</button>
-          <span class="stage-tip" id="stage-tip"></span>
-          <button class="btn btn-key" type="button" id="take" hidden>출력으로 전환 →</button>
-        </div>
-        <div class="screens" id="screens">
-          <div class="screen">
-            <div class="screen-label"><b id="edit-badge">편집</b><span id="edit-name"></span></div>
-            <div class="preview-wrap">
-              <div class="preview" id="preview" tabindex="0" aria-label="편집할 화면"></div>
-              <div class="preview-hidden" id="preview-hidden" hidden>미리보기를 잠시 가렸습니다</div>
+      <div class="stage-stack">
+        <section class="stage" aria-label="방송 화면">
+          <div class="stage-head">
+            <div class="seg" id="broadcast-layout" role="group" aria-label="일반 채널 방송 방향">
+              <button type="button" data-layout="main" aria-pressed="true" title="기본 화면과 일반 송출 대상을 가로로 설정">가로 방송</button>
+              <button type="button" data-layout="vertical" aria-pressed="false" title="세로 화면을 켜고 일반 송출 대상을 세로로 설정">세로 방송</button>
+            </div>
+            <button type="button" class="mode" id="studio" aria-pressed="false" title="다음 장면을 먼저 준비하고 전환합니다">스튜디오 모드</button>
+            <button type="button" class="mode" id="dual" aria-pressed="false" hidden>두 화면 보기</button>
+            <span class="stage-tip" id="stage-tip"></span>
+            <button class="mode" type="button" id="manage-docks" aria-controls="modal" title="도크 표시, 잠금 및 저장한 배치">도크</button>
+            <button class="mode" type="button" id="focus-preview" aria-pressed="false" title="하단과 오른쪽 패널을 접어 미리보기를 확대합니다">화면 집중</button>
+            <button class="btn btn-key" type="button" id="take" hidden>출력으로 전환 →</button>
+          </div>
+          <div class="screens" id="screens">
+            <div class="screen">
+              <div class="screen-label"><b id="edit-badge">편집</b><span id="edit-name"></span></div>
+              <div class="preview-wrap">
+                <div class="preview" id="preview" tabindex="0" aria-label="편집할 화면"></div>
+                <div class="preview-hidden" id="preview-hidden" hidden>미리보기를 잠시 가렸습니다</div>
+              </div>
+            </div>
+            <div class="screen-grip" tabindex="0" role="separator" aria-label="미리보기 분할 비율" aria-orientation="vertical" title="끌어 크기 조절 · 두 번 클릭하면 기본 비율" id="screen-grip"></div>
+            <div class="screen" id="monitor-screen" hidden>
+              <div class="screen-label"><b id="monitor-badge">출력</b><span id="monitor-name"></span></div>
+              <div class="preview-wrap"><div class="preview" id="monitor"></div></div>
             </div>
           </div>
-          <div class="screen" id="monitor-screen" hidden>
-            <div class="screen-label"><b id="monitor-badge">출력</b><span id="monitor-name"></span></div>
-            <div class="preview-wrap"><div class="preview" id="monitor"></div></div>
+          <div class="telemetry">
+            <span id="health"></span>
+            <div class="chips">
+              <span class="chip" id="chip-video">–</span>
+              <span class="chip" id="chip-viewers" hidden></span>
+              <span class="chip chip-on" id="chip-rec" hidden>● 녹화 중</span>
+              <span class="chip chip-on" id="chip-live" hidden>● 송출 중</span>
+            </div>
+            <span id="video-rate"></span>
+            <span id="dropped"></span>
+            <span id="viewers" hidden></span>
+            <button type="button" class="mode" id="btn-stats" title="CPU, 메모리, 놓친 프레임 등 자세한 상태">통계</button>
+            <svg id="trend" viewBox="0 0 120 24" preserveAspectRatio="none" aria-label="최근 60초 총 송출 비트레이트" hidden>
+              <polyline id="rate-line" fill="none" stroke="currentColor" stroke-width="2"/>
+            </svg>
           </div>
-        </div>
-        <div class="telemetry">
-          <span id="health"></span>
-          <span id="video-rate"></span>
-          <span id="dropped"></span>
-          <span id="viewers" hidden></span>
-          <button type="button" class="mode" id="btn-stats" title="CPU, 메모리, 놓친 프레임 등 자세한 상태">통계</button>
-          <svg id="trend" viewBox="0 0 120 24" preserveAspectRatio="none" aria-label="최근 60초 총 송출 비트레이트" hidden>
-            <polyline id="rate-line" fill="none" stroke="currentColor" stroke-width="2"/>
-          </svg>
-        </div>
-      </section>
-
-      <aside class="side">
-        <section class="panel">
-          <div class="panel-head">
-            <h2>방송 제어</h2>
-            <div class="tools">
-              <button class="mini" id="btn-timer" type="button" title="정한 시간 뒤에 송출·녹화를 멈춥니다">타이머</button>
-              <button class="mini" id="inspect" type="button">송출 점검</button>
-            </div>
-          </div>
-          <div class="stack">
-            <button class="btn btn-key" id="btn-live" type="button">송출 시작</button>
-            <div class="record-row">
-              <button class="btn" id="btn-rec" type="button">녹화 시작</button>
-              <select id="rec-layout" aria-label="녹화할 출력 화면" hidden>
-                <option value="main">기본 화면</option><option value="vertical">세로 화면</option><option value="both">가로+세로</option>
-              </select>
-            </div>
-            <!-- 녹화 중에만 보이는 일시 정지·나누기·챕터 단추. output-more.js 가 채운다. -->
-            <div class="record-more" id="rec-more" hidden></div>
-            <div class="clip-row">
-              <button class="btn" id="btn-replay" type="button" aria-pressed="false" title="기본 화면의 최근 영상을 메모리에 보관합니다">다시보기 켜기</button>
-              <button class="btn" id="btn-clip" type="button" disabled>클립 저장</button>
-            </div>
-            <div class="clip-row">
-              <button class="btn" id="btn-camera" type="button" aria-pressed="false" title="다른 앱에서 OBS Virtual Camera를 선택하세요.">가상 카메라 시작</button>
-              <button class="btn" id="btn-camera-out" type="button" title="가상 카메라로 내보낼 것: 출력 화면, 미리보기, 장면 하나, 소스 하나">출력 화면</button>
-            </div>
-          </div>
-          <p class="hint timer-line" id="timer-line" role="status" hidden></p>
-          <p class="msg" id="msg" role="status" aria-live="polite"></p>
         </section>
 
-        <section class="panel" id="channels">
+        <div class="editor-line">
+          <button type="button" class="mini scroll-tools" id="tools-back" aria-label="앞쪽 편집 도구" hidden>‹</button>
+          <div class="arrange" id="arrange" role="group" aria-label="편집 도구">
+            <div class="seg" id="layout-seg" role="group" aria-label="편집 화면만 전환" hidden>
+              <button type="button" data-layout="main" class="is-on">가로 편집</button>
+              <button type="button" data-layout="vertical">세로 편집</button>
+            </div>
+            <button class="mini" type="button" data-how="fit" title="비율을 지키며 화면 안에 맞춤">맞춤</button>
+            <button class="mini" type="button" data-how="fill" title="비율을 지키며 화면을 가득 채움">채움</button>
+            <button class="mini" type="button" data-how="stretch" title="비율 무시하고 화면에 늘림">늘림</button>
+            <button class="mini" type="button" data-how="center" title="화면 가운데로">가운데</button>
+            <button class="mini" type="button" data-how="rotate" title="90도 돌리기">회전</button>
+            <button class="mini" type="button" data-how="reset" title="위치·크기·자르기를 처음으로">초기화</button>
+            <button class="mini" type="button" id="tb-transform" data-need title="위치·크기·회전·자르기·혼합 모드를 숫자로 넣기">변형</button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button class="mini" type="button" id="tb-undo" data-icon="undo" title="실행 취소 (Ctrl+Z)" aria-label="실행 취소" disabled></button>
+            <button class="mini" type="button" id="tb-redo" data-icon="redo" title="다시 실행 (Ctrl+Y)" aria-label="다시 실행" disabled></button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button class="mini" type="button" id="tb-copy" data-need data-icon="copy" title="복사 (Ctrl+C)" aria-label="복사"></button>
+            <button class="mini" type="button" id="tb-paste" data-icon="paste" title="붙여넣기 (Ctrl+V) · 같은 소스를 함께 씁니다. Shift 를 누른 채 누르면 소스까지 새로 만듭니다." aria-label="붙여넣기"></button>
+            <button class="mini" type="button" id="tb-dup" data-need data-icon="duplicate" title="복제 (Ctrl+D)" aria-label="복제"></button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button class="mini" type="button" data-need data-align="left" data-icon="alignLeft" title="화면 왼쪽에 붙이기" aria-label="화면 왼쪽에 붙이기"></button>
+            <button class="mini" type="button" data-need data-align="hcenter" data-icon="alignHCenter" title="가로 가운데로" aria-label="가로 가운데로"></button>
+            <button class="mini" type="button" data-need data-align="right" data-icon="alignRight" title="화면 오른쪽에 붙이기" aria-label="화면 오른쪽에 붙이기"></button>
+            <button class="mini" type="button" data-need data-align="top" data-icon="alignTop" title="화면 위에 붙이기" aria-label="화면 위에 붙이기"></button>
+            <button class="mini" type="button" data-need data-align="vcenter" data-icon="alignVCenter" title="세로 가운데로" aria-label="세로 가운데로"></button>
+            <button class="mini" type="button" data-need data-align="bottom" data-icon="alignBottom" title="화면 아래에 붙이기" aria-label="화면 아래에 붙이기"></button>
+            <button class="mini" type="button" id="tb-dist-h" data-icon="distH" title="가로로 고르게 벌리기 (잠그지 않은 보이는 소스 모두)" aria-label="가로로 고르게 벌리기"></button>
+            <button class="mini" type="button" id="tb-dist-v" data-icon="distV" title="세로로 고르게 벌리기 (잠그지 않은 보이는 소스 모두)" aria-label="세로로 고르게 벌리기"></button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button class="mini" type="button" id="tb-safe" data-icon="safe" aria-pressed="false" title="안전 영역 선 보이기 / 숨기기" aria-label="안전 영역 선"></button>
+            <button class="mini" type="button" id="tb-shot" data-icon="camera" title="스크린샷 찍기" aria-label="스크린샷 찍기"></button>
+            <button class="mini" type="button" id="tb-projector" data-icon="monitor" title="프로젝터 (다른 모니터·창에 띄우기)" aria-label="프로젝터"></button>
+            <!-- OBS 의 '독' 메뉴 자리. 플러그인이 독을 맡겼을 때만 나온다. -->
+            <button class="mini" type="button" id="docks-pick" title="플러그인 독 보이기·숨기기" hidden>독</button>
+          </div>
+          <button type="button" class="mini scroll-tools" id="tools-next" aria-label="뒤쪽 편집 도구" hidden>›</button>
+          <div class="layout-buttons">
+            <button type="button" class="mini" id="panel-toggle" aria-controls="live-side" aria-expanded="true" title="오른쪽 패널 접기" aria-label="오른쪽 패널 접기" data-icon="sidebar"></button>
+            <button type="button" class="mini" id="layout-reset" title="패널 배치 초기화" aria-label="패널 배치 초기화" data-icon="restore"></button>
+          </div>
+        </div>
+      </div>
+      <aside class="side" id="live-side" aria-label="방송 설정">
+        <section class="panel" id="channels" data-dock="channels">
           <div class="panel-head">
             <h2>송출 대상</h2>
             <button class="mini" id="btn-add-target" type="button" title="서버 주소와 스트림 키를 직접 넣어 추가">＋</button>
           </div>
-          <div class="chan-bar" id="channel-bar" aria-label="플랫폼 연결"></div>
+          <button id="fixed-screen" class="btn" type="button">
+            <strong>TikTok 화면 분리</strong><span id="fixed-label">소스 선택 ›</span>
+          </button>
           <ul class="list" id="targets"></ul>
           <p class="hint" id="targets-empty">송출 대상이 없습니다. 위에서 방송할 플랫폼을 눌러 연결하세요. 목록에 없는 곳은 ＋ 로 서버 주소와 스트림 키를 직접 넣습니다.</p>
         </section>
 
-        <section class="panel">
+        <section class="panel" data-dock="transitions">
           <div class="panel-head">
             <h2>장면 전환</h2>
             <div class="tools">
@@ -159,7 +159,30 @@
           <div id="studio-tools" hidden></div>
         </section>
 
-        <section class="panel">
+        <section class="panel" data-dock="outputs">
+          <div class="panel-head">
+            <h2>녹화 · 출력 도구</h2>
+            <div class="tools">
+              <button class="mini" id="btn-timer" type="button" title="정한 시간 뒤에 송출·녹화를 멈춥니다">타이머</button>
+            </div>
+          </div>
+          <div class="stack">
+
+            <div class="record-more" id="rec-more" hidden></div>
+            <div class="clip-row">
+              <button class="btn" id="btn-replay" type="button" aria-pressed="false" title="기본 화면의 최근 영상을 메모리에 보관합니다">다시보기 켜기</button>
+              <button class="btn" id="btn-clip" type="button" disabled>클립 저장</button>
+            </div>
+            <div class="clip-row">
+              <button class="btn" id="btn-camera" type="button" aria-pressed="false" title="다른 앱에서 OBS Virtual Camera를 선택하세요.">가상 카메라 시작</button>
+              <button class="btn" id="btn-camera-out" type="button" title="가상 카메라로 내보낼 것: 출력 화면, 미리보기, 장면 하나, 소스 하나">출력 화면</button>
+            </div>
+          </div>
+          <p class="hint timer-line" id="timer-line" role="status" hidden></p>
+
+        </section>
+
+        <section class="panel" data-dock="overlays">
           <div class="panel-head">
             <h2>유케 오버레이</h2>
             <span class="dot" id="yukke-dot" title="유케 연결 상태"></span>
@@ -169,8 +192,8 @@
         </section>
       </aside>
 
-      <!-- 소스 설정과 필터. 미리보기를 보면서 고칠 수 있게 오른쪽 칸 자리에 연다. -->
-      <aside class="drawer panel" id="drawer" hidden>
+      <!-- 소스 설정과 필터 도크. 처음에는 오른쪽에 배치한다. -->
+      <aside class="drawer panel" id="drawer" data-dock="properties" hidden>
         <header class="panel-head">
           <h2 id="drawer-title"></h2>
           <div class="tools">
@@ -189,8 +212,13 @@
 
     </div>
 
-    <footer class="dock">
-      <section class="panel dock-col">
+    <div class="dock-divider">
+      <button type="button" class="mini" id="dock-less" title="하단 패널 줄이기" aria-label="하단 패널 줄이기">−</button>
+      <div role="separator" aria-label="하단 패널 높이" aria-orientation="horizontal" aria-controls="studio-dock" title="위아래로 끌어 높이 조절 · 두 번 클릭하면 초기화" tabindex="0" id="dock-resize"></div>
+      <button type="button" class="mini" id="dock-more" title="하단 패널 늘리기" aria-label="하단 패널 늘리기">＋</button>
+    </div>
+    <footer class="dock" id="studio-dock">
+      <section class="panel dock-col" data-dock="scenes">
         <div class="panel-head">
           <h2>장면</h2>
           <div class="tools">
@@ -206,7 +234,7 @@
         <ul class="list scroll" id="scenes"></ul>
       </section>
 
-      <section class="panel dock-col">
+      <section class="panel dock-col" data-dock="sources">
         <div class="panel-head">
           <h2>소스</h2>
           <div class="tools">
@@ -222,7 +250,7 @@
         <ul class="list scroll" id="items"></ul>
       </section>
 
-      <section class="panel dock-col dock-mixer">
+      <section class="panel dock-col dock-mixer" data-dock="mixer">
         <div class="panel-head">
           <h2>오디오 믹서</h2>
           <div class="tools">
@@ -232,13 +260,14 @@
         <ul class="mixer scroll" id="mixer"></ul>
       </section>
     </footer>
+    <p class="msg" id="msg" role="status" aria-live="polite"></p>
   </main>
 
   <!-- 연동 화면: 플랫폼 계정을 잇고 방송 제목·카테고리·스트림 키를 받아 온다. -->
   <main class="page page-simple" id="page-platforms" hidden>
     <header class="bar"><h1>연동</h1></header>
     <div class="pane scroll">
-      <p class="note">플랫폼 계정을 이으면 방송 제목과 카테고리를 여기서 넣고, 스트림 키를 받아 송출 대상으로 바로 등록할 수 있습니다. 틱톡은 방송 화면의 '송출 대상'에서 넣습니다.</p>
+      <p class="note">플랫폼 계정을 이으면 방송 제목과 카테고리를 여기서 넣고, 스트림 키를 받아 송출 대상으로 바로 등록할 수 있습니다. 틱톡은 방송 화면 위쪽의 '채널 연결'에서 넣습니다.</p>
       <p class="msg" id="platform-msg" role="status" aria-live="polite"></p>
       <div class="cards" id="platform-list"></div>
     </div>
@@ -248,7 +277,7 @@
   <main class="page page-simple" id="page-decor" hidden>
     <header class="bar"><h1>꾸미기</h1></header>
     <div class="pane scroll">
-      <p class="note">후원 알림이나 채팅창 같은 위젯은 유케 오버레이가 맡습니다. 방송 화면 오른쪽의 '유케 오버레이'에서 넣어 주세요.</p>
+      <p class="note">후원 알림이나 채팅창 같은 위젯은 유케 오버레이가 맡습니다. 방송 화면의 '유케 오버레이'에서 넣어 주세요.</p>
       <div class="tabs" id="decor-tabs"></div>
       <p class="msg" id="decor-msg" role="status" aria-live="polite"></p>
       <div id="decor-body"></div>

@@ -150,12 +150,12 @@ export function renderMixer(s) {
       // 고급 오디오 속성에서 0 dB 넘게 올린 소스는 슬라이더도 거기까지 늘린다.
       const max = a.db > 0 ? 26 : 0;
       if (Number(slider.max) !== max) slider.max = max;
-      if (document.activeElement !== slider) slider.value = a.db;
+      if (list.ownerDocument.activeElement !== slider) slider.value = a.db;
       slider.disabled = a.locked;
       slider.title = a.locked ? "음량 잠금 (오른쪽 단추 차림표에서 풉니다)" : "음량";
     }
     const db = list.querySelector(`[data-db="${a.uuid}"]`);
-    if (db && document.activeElement !== slider) db.textContent = dbText(a.db);
+    if (db && list.ownerDocument.activeElement !== slider) db.textContent = dbText(a.db);
     const mute = list.querySelector(`[data-mute="${a.uuid}"]`);
     if (mute && mute.dataset.muted !== String(a.muted)) {
       mute.dataset.muted = String(a.muted);
@@ -171,7 +171,9 @@ export function renderMixer(s) {
 
 let lastTick = 0;
 async function tick() {
-  if (state.page !== "live" || document.hidden || !rows.size) return;
+  if (!rows.size) return;
+  const doc = $("mixer").ownerDocument;
+  if (doc.hidden || (doc === document && state.page !== "live")) return;
   let levels;
   try {
     levels = await invoke("levels_detail");
@@ -492,7 +494,7 @@ function pauseKeys(on) {
   invoke("hotkeys_pause", { on }).catch(() => {});
   clearInterval(pauseWatch);
   // 칸이 든 창이 닫히면 blur 가 오지 않는다. 칸을 떠났는지 스스로 살펴 꼭 다시 켠다.
-  if (on) pauseWatch = setInterval(() => document.activeElement?.classList.contains("hold-key") || pauseKeys(false), 400);
+  if (on) pauseWatch = setInterval(() => $("drawer").ownerDocument.activeElement?.classList.contains("hold-key") || pauseKeys(false), 400);
 }
 
 function keyBox(value) {

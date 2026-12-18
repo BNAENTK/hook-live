@@ -2,7 +2,28 @@
 export const { invoke } = window.__TAURI__.core;
 export const { listen } = window.__TAURI__.event;
 
-export const $ = (id) => document.getElementById(id);
+// Controls move with their original listeners. Commands always use the main Tauri bridge.
+export const floatingPanels = new Map();
+export function $(id) {
+  const local = document.getElementById(id);
+  if (local) return local;
+  for (const panel of floatingPanels.values()) {
+    const child = panel.ownerDocument.getElementById(id);
+    if (child) return child;
+  }
+  return null;
+}
+
+const handlers = [];
+export function onWorkspaceEvent(type, callback, capture = false) {
+  handlers.push([type, callback, capture]);
+  document.addEventListener(type, callback, capture);
+}
+
+export function bindDockEvents(doc) {
+  for (const args of handlers) doc.addEventListener(...args);
+  return () => { for (const args of handlers) doc.removeEventListener(...args); };
+}
 
 /** 요소를 만든다. `on...` 은 이벤트, `class`/`text` 는 줄임말, 나머지는 속성이다. */
 export function el(tag, props = {}, ...kids) {

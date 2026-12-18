@@ -1,6 +1,6 @@
 // 장면 전환과 스튜디오 모드: 이름 붙인 전환 목록(추가·이름 바꾸기·삭제·설정), T 바, 빠른 전환,
 // 전환 단추 옆 길이 칸, 스튜디오 모드 옵션.
-import { $, el, invoke } from "./api.js";
+import { $, el, invoke, onWorkspaceEvent } from "./api.js";
 import { ask, choose, confirmBox, openModal } from "./dialogs.js";
 import { createPropsForm } from "./forms.js";
 import { app, state, transitionKinds } from "./shared.js";
@@ -229,10 +229,10 @@ export function renderTransitions(s) {
       el("option", { value: t.name, text: t.name === t.kind_name ? t.name : `${t.name} · ${t.kind_name}` })));
     select.value = s.studio.current;
   }
-  if (document.activeElement !== select) select.value = s.studio.current;
+  if (select.ownerDocument.activeElement !== select) select.value = s.studio.current;
   const current = infoOf(s.studio.current);
   const time = $("transition-ms");
-  if (document.activeElement !== time) time.value = s.transition.ms;
+  if (time.ownerDocument.activeElement !== time) time.value = s.transition.ms;
   time.disabled = untimed(current);
   $("transition-props").disabled = !current?.configurable;
   $("transition-rename").disabled = !current?.configurable;
@@ -307,7 +307,7 @@ export function initTransitions() {
     onchange: releaseTbar,
   });
   // 창 밖에서 손을 떼도 놓은 것으로 친다.
-  window.addEventListener("pointerup", () => dragging && setTimeout(releaseTbar, 0));
+  onWorkspaceEvent("pointerup", () => dragging && setTimeout(releaseTbar, 0));
   $("studio-tools").append(
     el("div", { class: "tbar-row" }, el("span", { class: "unit", text: "T 바" }), bar),
     el("div", { class: "panel-head quick-head" },

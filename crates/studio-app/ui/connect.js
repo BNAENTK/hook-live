@@ -98,6 +98,7 @@ export function renderChannels() {
       const ready = !!target?.has_key;
       return el("button", {
         class: `chan${ready ? " is-on" : ""}`, type: "button", disabled: busy,
+        "aria-label": ready ? channel.name + " 연결됨" : channel.name,
         title: ready ? `${channel.name} 연결됨. 눌러서 키를 바꾸거나 연결을 끊습니다.` : `${channel.name} 연결`,
         onclick: () => channel.id === "tiktok" && state.streamlabs ? openStreamlabs({ connect: true }) : openConnect(channel),
       }, badge(channel), el("span", { text: channel.name }), ready ? el("b", { class: "tick", text: "✓", "aria-label": "연결됨" }) : null);
@@ -112,8 +113,119 @@ export function finishStreamlabs() {
   if (panel?.isConnected) closeModal();
 }
 
-export function openStreamlabs({ connect = false } = {}) {
+// Availability and visibility come from the engine. Never infer permission from a source name.
+export function routeControl(route, scene, changed, drawer = false) {
+  const input = el("input", { type: "checkbox", checked: route.enabled, disabled: !!route.reason,
+    onchange: async () => {
+      input.disabled = true;
+      try {
+        const snap = await invoke("source_route", { scene, uuid: route.uuid, on: input.checked });
+        app.apply(snap);
+        changed?.();
+      } catch (err) {
+        input.checked = !input.checked;
+        app.say(String(err), true);
+      } finally { input.disabled = !!route.reason; }
+    } });
+  const note = route.reason ?? (route.visible ? (drawer ? "현재 장면에만 적용 · 변경 시 바로 반영" : "") : "편집 화면에서 숨김");
+  return el("div", { class: "source-route" },
+    el("label", { class: "check" }, input, drawer ? "TikTok에도 표시" : route.name),
+    note ? el("small", { class: "hint", text: note }) : null);
+}
+
+export function openFixed() {
+  if (isModalOpen() || state.starting || !state.snap) return;
+  const locked = state.snap.streaming;
+  const scene = state.snap.route_id;
+  const options = state.snap.source_routes ?? [];
+  const extra = new Set();
+  const targets = state.targets.filter(t => t.enabled && !t.fixed);
+  const size = state.snap.fixed_size ?? state.snap.video;
+  let portrait = size.height > size.width;
+  const format = el("div", { class: "seg fixed-format", role: "group", "aria-label": "TikTok 방송 방향" },
+    ...["가로", "세로"].map((text, i) => el("button", { type: "button", text, disabled: locked,
+      onclick: () => { portrait = i === 1; draw(); } })));
+  const canvas = el("canvas", { width: 480, height: 270, "aria-label": "TikTok 화면 미리보기" });
+  const result = el("p", { class: "fixed-result", role: "status" });
+  const error = el("p", { class: "fixed-error", role: "alert" });
+  const refresh = el("button", { class: "btn", type: "button", text: "미리보기 새로고침", onclick: draw });
+  const list = (items, selection, label) => el("div", { class: "fixed-options" },
+    items.map(item => el("label", {},
+      el("input", { type: "checkbox", onchange: e => {
+        if (e.target.checked) selection.add(item);
+        else selection.delete(item);
+        summary();
+      } }), label(item))));
+  const body = el("div", { class: "fixed-config" },
+    el("div", {},
+      el("h3", { text: "TikTok 방송 방향" }), format,
+      el("h3", { text: state.snap.scenes[state.snap.current] + " · TikTok에도 표시" }),
+      options.length ? el("div", { class: "fixed-options" }, options.map(r => routeControl(r, scene, draw))) :
+        el("p", { class: "hint", text: "장면에 카메라 등 영상 소스를 추가하세요." }),
+      el("p", { class: "hint", text: "체크 변경은 이 장면에 즉시 저장됩니다. 유케 순위표와 화면 캡처는 차단됩니다." }),
+      !locked && state.streamlabs && el("h3", { text: "함께 송출할 채널 · 이번만" }),
+      !locked && state.streamlabs && (targets.length ? list(targets, extra, t => t.name + (t.layout === "vertical" ? " · 세로" : " · 기본")) :
+        el("p", { class: "hint", text: "동시송출하려면 먼저 송출 대상에서 다른 채널을 켜세요." }))),
+    el("div", {}, el("h3", { text: "TikTok 미리보기 · 정지 화면" }),
+      el("div", { class: "fixed-frame" }, canvas),
+      result, refresh, error,
+      el("p", { class: "hint", text: "장면을 전환하면 TikTok도 따라갑니다. 표시할 소스가 없으면 검은 화면이 나갑니다." }),
+      el("p", { class: "hint", text: "소리는 공유됩니다. 입력 영상에 이미 합성된 순위표는 제거할 수 없습니다." })));
+  let revision = 0, rendered = false;
+  function summary() {
+    result.textContent = extra.size ? "함께 송출 · " + [...extra].map(t => t.name).join(", ") :
+      (locked ? "방송 중 · 표시 변경 즉시 적용" : "TikTok 방송 방향은 모든 장면에 적용됩니다.");
+  }
+  async function draw() {
+    const seq = ++revision;
+    rendered = false;
+    error.textContent = "";
+    summary();
+    const ctx = canvas.getContext("2d");
+    [...format.children].forEach((button, i) => {
+      button.classList.toggle("is-on", portrait === !!i);
+      button.setAttribute("aria-pressed", String(portrait === !!i));
+    });
+    const long = Math.max(size.width, size.height), short = Math.min(size.width, size.height);
+    const edge = Math.max(1, Math.floor(480 * short / long));
+    canvas.width = portrait ? edge : 480;
+    canvas.height = portrait ? 480 : edge;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    try {
+      if (scene !== state.snap.route_id) throw Error("장면이 바뀌었습니다. 화면 설정을 다시 여세요.");
+      const bytes = await invoke("fixed_preview", { portrait });
+      if (seq !== revision || !canvas.isConnected) return;
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(bytes), canvas.width, canvas.height), 0, 0);
+      rendered = true;
+    } catch (err) { if (seq === revision) error.textContent = String(err); }
+  }
+  async function save(next) {
+    try {
+      if (next && !rendered) throw Error("TikTok에 보낼 소스를 켜고 미리보기를 확인하세요.");
+      if (extra.size && !next) throw Error("선택한 채널과 함께 방송하려면 TikTok 송출 설정을 누르세요.");
+      if (next && [...extra].some(t => t.needs_key && !t.has_key || t.layout === "vertical" && !state.snap.vertical))
+        throw Error("선택한 채널의 스트림 키와 세로 화면 설정을 확인하세요.");
+      app.apply(await invoke("fixed_set", { portrait }));
+      if (!body.isConnected) return false;
+      if (next && !state.snap.fixed_sources?.length) throw Error("현재 출력 장면에서 TikTok에 표시할 소스를 켜 주세요.");
+      if (next) {
+        closeModal();
+        openStreamlabs({ companions: [...extra] });
+      }
+    } catch (err) { error.textContent = String(err); return false; }
+  }
+  const buttons = [{ label: "닫기" }];
+  if (!locked) {
+    buttons.push({ label: "방향 저장", run: () => save(false), key: !state.streamlabs });
+    if (state.streamlabs) buttons.push({ label: "TikTok 송출 설정", key: true, run: () => save(true) });
+  }
+  openModal({ title: "TikTok 화면 분리", body, buttons, wide: true });
+  draw();
+}
+
+export function openStreamlabs({ connect = false, companions = [] } = {}) {
   if (panel || isModalOpen() || state.starting || state.snap?.streaming || !state.streamlabs) return;
+  if (!connect && !state.snap?.fixed_sources?.length) return openFixed();
   const channel = CHANNELS.find(c => c.id === "tiktok");
   const status = el("p", { class: "tt-progress", role: "status", text: "TikTok 설정을 준비하고 있습니다…" });
   const slot = el("div", { class: "tt-viewport" }, status);
@@ -122,12 +234,15 @@ export function openStreamlabs({ connect = false } = {}) {
     onclick: () => showSettings() });
   const manual = el("button", { class: "btn", type: "button", text: "키로 연결",
     onclick: () => openConnect(channel) });
-  const bar = el("div", { class: "tt-actions" }, help, manual, settings);
+  const split = el("button", { class: "btn", type: "button", text: "화면 분리",
+    onclick: () => { closeModal(); openFixed(); } });
+  const bar = el("div", { class: "tt-actions" }, help, split, manual, settings);
   const modal = $("modal").querySelector(".modal");
   let timer, busy = false, ready = false, last = "", attempts = 0;
   const observer = new ResizeObserver(place);
   panel = slot;
-  openModal({ title: "TikTok LIVE", body: slot, onClose: () => {
+  const title = companions.length ? "TikTok 외 " + companions.length + "곳 동시송출" : "TikTok LIVE";
+  openModal({ title, body: slot, onClose: () => {
     panel = null;
     observer.disconnect();
     window.removeEventListener("resize", place);
@@ -153,7 +268,7 @@ export function openStreamlabs({ connect = false } = {}) {
     busy = true;
     clearTimeout(timer);
     try {
-      const mounted = await invoke("streamlabs_panel", { bounds });
+      const mounted = await invoke("streamlabs_panel", { bounds, companions: companions.map(t => t.id) });
       if (panel !== slot) return;
       if (!mounted) {
         if (++attempts < 80) timer = setTimeout(place, 200);
@@ -176,10 +291,16 @@ export function openStreamlabs({ connect = false } = {}) {
 
   async function showSettings() {
     if (panel !== slot || !ready || state.snap?.streaming) return;
+    if (!state.snap.fixed_sources?.length) {
+      closeModal();
+      return openFixed();
+    }
     settings.disabled = true;
     try {
       await invoke("streamlabs_open");
-      help.textContent = "TikTok이 안 보이면 Close를 눌러 로그인과 계정 연결을 확인하세요.";
+      help.textContent = companions.length ? "함께 송출 · " + companions.map(t => t.name).join(", ") :
+        "현재 출력 · " + state.snap.fixed_sources.map(s => s.name).join(" · ");
+      help.title = help.textContent;
     } catch (e) {
       help.textContent = String(e);
     } finally {
@@ -282,7 +403,7 @@ function openConnect(channel) {
     el("option", { value: "main", text: `가로 화면 (${s.video.width}×${s.video.height})` }),
     s.vertical ? el("option", { value: "vertical", text: `세로 화면 (${s.vertical.width}×${s.vertical.height})` }) : null,
   );
-  layout.value = (target ? target.layout === "vertical" : channel.vertical) && s.vertical ? "vertical" : "main";
+  layout.value = (target ? target.layout === "vertical" : s.layout === "vertical") && s.vertical ? "vertical" : "main";
 
   const open = channel.id === "tiktok"
     ? el("button", { class: "btn", type: "button", text: "TikTok LIVE 센터 열기 ↗", onclick: () => invoke("tiktok_center").catch((e) => { error.textContent = String(e); }) })
@@ -295,8 +416,8 @@ function openConnect(channel) {
     channel.id === "tiktok" ? tiktokVerification() : null,
     el("label", { class: "field" }, el("span", { text: channel.server ? "서버 주소" : "서버 주소 (플랫폼 화면에서 복사)" }), server),
     el("label", { class: "field" }, el("span", { text: "스트림 키" }), key),
-    el("label", { class: "field" }, el("span", { text: "보낼 화면" }), layout),
-    channel.vertical && !s.vertical ? el("p", { class: "hint", text: "세로 화면으로 보내려면 설정 › 영상에서 '세로 화면도 함께 출력'을 켜세요." }) : null,
+    channel.id === "tiktok" ? el("p", { class: "note", text: "방송 방향과 소스는 TikTok 화면 분리에서 선택하세요." }) :
+      el("label", { class: "field" }, el("span", { text: "보낼 화면" }), layout),
     el("p", { class: "hint", text: channel.note }),
     channel.login ? el("p", { class: "hint", text: "키를 붙여 넣는 대신, 왼쪽 '연동' 화면에서 계정으로 로그인하면 방송 제목을 바꾸고 키를 저절로 받아 올 수 있습니다(플랫폼에 개발자 앱 등록이 한 번 필요합니다)." }) : null,
     el("p", { class: "hint", text: "스트림 키는 이 PC 의 Windows 계정으로만 풀 수 있게 잠가서 저장합니다." }),

@@ -772,7 +772,7 @@ fn auto_run(app: &AppHandle, mode: &str, bandwidth: bool) -> Reply<AutoReport> {
         let found = {
             let guard = state.settings.lock().map_err(|_| "설정 잠금이 깨졌습니다.".to_string())?;
             let rtmp = |server: &str| matches!(Protocol::parse(server), Some(Protocol::Rtmp | Protocol::Rtmps));
-            guard.targets.iter().find(|t| t.enabled && !t.key.is_empty() && rtmp(&t.server)).map(|t| {
+            guard.targets.iter().find(|t| t.enabled && !crate::fixed::protected(t) && !t.key.is_empty() && rtmp(&t.server)).map(|t| {
                 (t.clone(), guard.target_more.get(&t.id).cloned().unwrap_or_default())
             })
         };
@@ -787,6 +787,7 @@ fn auto_run(app: &AppHandle, mode: &str, bandwidth: bool) -> Reply<AutoReport> {
                         // 트위치는 시험 모드로 보내 방송이 실제로 나가지 않게 한다.
                         extra.bwtest = more::is_twitch(&target.server);
                         let spec = TargetSpec {
+                            fixed: false,
                             id: target.id.clone(),
                             name: target.name.clone(),
                             server: target.server.clone(),

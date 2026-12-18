@@ -63,7 +63,7 @@ export function createPropsForm({ load, update, click, onError }) {
   }
 
   function draw(dto) {
-    const active = document.activeElement;
+    const active = root.ownerDocument.activeElement;
     const name = root.contains(active) ? active.dataset.prop : null;
     const caret = name && "selectionStart" in active ? active.selectionStart : null;
     // 보이지 않는 항목은 null 로 온다. 그대로 넘기면 "null" 이라는 글자가 찍히므로 걸러 낸다.

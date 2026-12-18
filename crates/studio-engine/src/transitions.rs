@@ -180,7 +180,7 @@ pub(crate) struct State {
     options: StudioOptions,
     /// T 바로 넘기는 중이면 넘어갈 장면 번호.
     tbar: Option<usize>,
-    black: bool,
+    pub(crate) black: bool,
     /// 방송에 내보내는 장면 사본. 같은 장면을 다시 걸 때 새로 만들지 않고 이것을 쓴다.
     shown: Option<Shown>,
     /// 전환이 끝나면 미리보기로 돌릴 장면(uuid). "맞바꾸기"는 OBS 처럼 전환이 끝난 뒤에 한다.
@@ -314,6 +314,7 @@ impl Engine {
     fn run_transition(&mut self, name: &str, ms: u32, animate: bool) {
         self.tr.tbar = None;
         self.tr.black = false;
+        self.check_fixed();
         TBAR.store(0, Ordering::SeqCst);
         let program = self.program_index();
         if animate || self.transition.is_none() {
@@ -905,6 +906,7 @@ impl Engine {
         }
         self.tr.tbar = None;
         TBAR.store(0, Ordering::SeqCst);
+        self.check_fixed();
         self.sync_shared();
         Ok(())
     }
@@ -976,6 +978,7 @@ impl Engine {
             Self::transition_to(&v.transition, None, &kind, quick.ms, true);
         }
         self.tr.black = true;
+        self.check_fixed();
         self.sync_shared();
         Ok(())
     }

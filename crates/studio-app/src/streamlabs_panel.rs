@@ -250,13 +250,14 @@ pub struct Bounds {
 }
 
 #[tauri::command]
-pub fn streamlabs_panel(bounds: Option<Bounds>) -> Reply<bool> {
+pub fn streamlabs_panel(state: tauri::State<crate::AppState>, bounds: Option<Bounds>, companions: Option<Vec<String>>) -> Reply<bool> {
     let host = HOST.load(SeqCst) as HWND;
     if host.is_null() {
         return Err("Streamlabs 화면을 준비하지 못했습니다.".into());
     }
     let Some(b) = bounds else {
         studio_engine::frontend::set_panel_open(false);
+        crate::fixed::panel(&state, None, &[])?;
         unsafe {
             ShowWindow(host, SW_HIDE);
         }
@@ -286,6 +287,11 @@ pub fn streamlabs_panel(bounds: Option<Bounds>) -> Reply<bool> {
         return Err("Streamlabs 화면을 표시할 수 없습니다.".into());
     }
     studio_engine::frontend::set_panel_open(true);
+    if let Err(err) = crate::fixed::panel(&state, studio_engine::frontend::panel_generation(), &companions.unwrap_or_default()) {
+        studio_engine::frontend::set_panel_open(false);
+        unsafe { ShowWindow(host, SW_HIDE); }
+        return Err(err);
+    }
     Ok(true)
 }
 

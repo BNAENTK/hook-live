@@ -47,15 +47,30 @@ unsafe impl Send for CameraView {}
 
 impl CameraView {
     fn new() -> anyhow::Result<Self> {
+        Self::with_size(None)
+    }
+
+    pub(crate) fn with_size(size: Option<(u32, u32)>) -> anyhow::Result<Self> {
         unsafe {
             let view = obs::obs_view_create();
             if view.is_null() {
-                bail!("가상 카메라 화면을 만들지 못했습니다.");
+                bail!("별도 화면을 만들지 못했습니다.");
             }
-            let video = obs::obs_view_add(view);
+            let video = if let Some((width, height)) = size {
+                let mut info = std::mem::zeroed();
+                if !obs::obs_get_video_info(&mut info) {
+                    obs::obs_view_destroy(view);
+                    bail!("영상 설정을 읽을 수 없습니다.");
+                }
+                info.base_width = width;
+                info.base_height = height;
+                info.output_width = width;
+                info.output_height = height;
+                obs::obs_view_add2(view, &mut info)
+            } else { obs::obs_view_add(view) };
             if video.is_null() {
                 obs::obs_view_destroy(view);
-                bail!("가상 카메라 화면을 만들지 못했습니다.");
+                bail!("별도 영상 출력을 만들지 못했습니다.");
             }
             Ok(Self { view, video, holder: None })
         }
@@ -66,7 +81,7 @@ impl CameraView {
     }
 
     /// 보여 줄 것을 바꾼다. 같은 것이면 건드리지 않는다.
-    fn show(&self, source: Option<&Source>) {
+    pub(crate) fn show(&self, source: Option<&Source>) {
         let wanted = source.map_or(ptr::null_mut(), Source::ptr);
         unsafe {
             let now = obs::obs_view_get_source(self.view, 0);

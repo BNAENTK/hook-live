@@ -265,7 +265,7 @@ fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> anyhow::Res
 
 /// 화면 한 장을 RGBA 로 읽어 온다. `source` 가 있으면 그 소스를, 없으면 방송 화면을 찍는다
 /// (`canvas` 가 null 이면 주 화면).
-unsafe fn grab(
+pub(crate) unsafe fn grab(
     canvas: *mut obs::obs_canvas_t,
     source: *mut obs::obs_source_t,
     width: u32,
@@ -281,7 +281,10 @@ unsafe fn grab(
     if !render.is_null() && !stage.is_null() && obs::gs_texrender_begin(render, width, height) {
         let black: crate::raw::V4 = crate::raw::V4([0.0, 0.0, 0.0, 1.0]);
         obs::gs_clear(obs::GS_CLEAR_COLOR, black.as_obs(), 0.0, 0);
-        obs::gs_ortho(0.0, width as f32, 0.0, height as f32, -100.0, 100.0);
+        let (w, h) = if source.is_null() { (width, height) } else {
+            (obs::obs_source_get_width(source), obs::obs_source_get_height(source))
+        };
+        obs::gs_ortho(0.0, w as f32, 0.0, h as f32, -100.0, 100.0);
         if !source.is_null() {
             // 화면에 나가 있지 않은 소스도 그려지게 "보이는 중"으로 잠깐 올린다.
             obs::obs_source_inc_showing(source);

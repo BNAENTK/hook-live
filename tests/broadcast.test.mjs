@@ -19,7 +19,7 @@ test("플러그인이 준비되고 켜 둔 수동 대상이 없을 때만 기본
   assert.equal(offerTikTok(true, [target]), false);
 });
 
-test("Streamlabs 송출 점검은 서버와 키를 요구하지 않고 기본 화면만 계산한다", () => {
+test("Streamlabs 송출 점검은 서버와 키를 요구하지 않는다", () => {
   const report = inspectBroadcast(snap, [{ name: "TikTok", enabled: true, streamlabs: true, layout: "main" }], prefs);
   assert.deepEqual(report.errors, []);
   assert.equal(report.destinations[0].size, "1280×720");
@@ -29,6 +29,16 @@ test("Streamlabs 송출 점검은 서버와 키를 요구하지 않고 기본 �
   assert.equal(outputStatus(active, [target, portrait]), "Streamlabs 송출 중");
   active.live[0].state = "reconnecting";
   assert.equal(outputStatus(active, [target]), "다시 연결 중");
+});
+
+test("TikTok은 출력 소스 없이는 차단하고 일반 채널과 별도로 해상도를 표시한다", () => {
+  const fixed = { ...portrait, fixed: true, name: "TikTok" };
+  assert.match(inspectBroadcast(snap, [fixed], prefs).errors.join(), /TikTok에 표시/);
+  const report = inspectBroadcast({ ...snap, vertical: null, fixed_sources: [{ name: "Camera" }],
+    fixed_size: { width: 720, height: 1280 } }, [fixed, target], prefs);
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(report.destinations.map(t => t.size), ["720×1280", "1280×720"]);
+  assert.equal(outputStatus({ streaming: true, live: [{ id: "streamlabs-session" }, { id: "a" }] }, []), "2곳 동시송출 중");
 });
 
 test("대기 장면과 실제 출력, 방향별 업로드 예산을 구별한다", () => {
