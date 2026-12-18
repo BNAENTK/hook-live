@@ -286,6 +286,7 @@ pub struct Engine {
     plugins: Vec<PluginInfo>,
     /// 스크립트 기능. 처음 쓸 때 켠다.
     scripting: Option<scripting::Scripting>,
+    obs_thread: Option<logfile::ObsThread>,
     /// 맨 마지막에 내려놓는다. 내려놓으면 libobs 가 꺼진다.
     context: Option<ObsContext>,
 }
@@ -315,7 +316,7 @@ impl Engine {
             .to_str()
             .ok_or_else(|| anyhow!("자료 폴더 경로를 글자로 바꿀 수 없습니다."))?
             .to_owned();
-        let logger = logfile::FileLog::open(&home.join("logs"));
+        let (logger, actor) = logfile::FileLog::open(&home.join("logs"));
         // 기본값이면 출력 크기는 캔버스와 같고 fps 는 정수, 소리는 48kHz 스테레오다(`output/more.rs`).
         let (ovi, audio) = output::more::startup(video, options);
         // 플러그인과 스크립트가 묻는 것(지금 장면, 방송 중인지)에 대답할 준비를 먼저 한다.
@@ -381,6 +382,7 @@ impl Engine {
             usage: media::Usage::start(),
             plugins: Vec::new(),
             scripting: None,
+            obs_thread: actor.try_recv().ok(),
             context: Some(context),
         };
         engine.init_transitions()?;
@@ -1284,6 +1286,16 @@ impl Drop for Engine {
         // OBS 스레드가 살아 있는 채로 DLL 이 내려가, 브라우저 플러그인(CEF)이 충돌한다
         // (obs-browser.dll, 0xc0000409). 그래서 libobs 가 다 내려갈 때까지 여기서 기다린다.
         let deadline = Instant::now() + SHUTDOWN_WAIT;
+        // obs_initialized() becomes false before COM teardown, the allocation
+        // report and removal of the wrapper's log and crash callbacks.
+        if let Some(actor) = self.obs_thread.take() {
+            if actor.wait(SHUTDOWN_WAIT) {
+                step("OBS 스레드 종료 완료");
+                return;
+            }
+            log::warn!("OBS 스레드 종료를 확인하지 못했습니다");
+        }
+        // Fallback if the thread handle wasn't available at startup.
         while unsafe { obs::obs_initialized() } {
             if Instant::now() >= deadline {
                 log::warn!("OBS 엔진 종료가 {SHUTDOWN_WAIT:?} 안에 끝나지 않았다");

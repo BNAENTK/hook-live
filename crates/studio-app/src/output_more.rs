@@ -29,6 +29,11 @@ use crate::{blocking, prefs_of, text, win, with_engine, with_settings, AppState,
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct OutputPrefs {
+    // 0 keeps the existing profile's main output settings.
+    pub tiktok_track: u32,
+    pub vertical_track: u32,
+    pub tiktok_kbps: u32,
+    pub tiktok_short_edge: u32,
     /// 송출·세로 송출·녹화에 쓸 영상 인코더 id. 송출과 녹화는 비어 있으면 "자동", 세로는 "가로와 같게"다.
     pub stream_encoder: String,
     pub vertical_encoder: String,
@@ -66,6 +71,10 @@ pub struct OutputPrefs {
 impl Default for OutputPrefs {
     fn default() -> Self {
         Self {
+            tiktok_track: 0,
+            vertical_track: 0,
+            tiktok_kbps: 0,
+            tiktok_short_edge: 0,
             stream_encoder: String::new(),
             vertical_encoder: String::new(),
             record_encoder: String::new(),
@@ -119,6 +128,12 @@ impl OutputPrefs {
         self.encoder_settings.retain(|key, value| key.contains(':') && value.as_object().is_some_and(|o| !o.is_empty()));
         self.stream_scale = clean_size(&self.stream_scale);
         self.record_scale = clean_size(&self.record_scale);
+        if self.tiktok_kbps != 0 {
+            self.tiktok_kbps = self.tiktok_kbps.clamp(500, 51_000);
+        }
+        if self.tiktok_short_edge != 0 {
+            self.tiktok_short_edge = self.tiktok_short_edge.clamp(144, 2160) / 2 * 2;
+        }
         self.track_kbps.resize(6, 0);
         for kbps in &mut self.track_kbps {
             if *kbps != 0 {
@@ -183,6 +198,10 @@ impl Prefs {
             EncoderPick { id, settings, width, height, filter }
         };
         OutputMore {
+            tiktok_track: o.tiktok_track,
+            vertical_track: o.vertical_track,
+            tiktok_kbps: o.tiktok_kbps,
+            tiktok_short_edge: o.tiktok_short_edge,
             stream: pick("stream", self.stream_encoder_id(), &o.stream_scale, o.stream_scale_filter),
             vertical: pick("vertical", o.vertical_encoder.clone(), &o.stream_scale, o.stream_scale_filter),
             record: pick("record", self.record_encoder_id(), &o.record_scale, o.record_scale_filter),
@@ -887,6 +906,29 @@ mod tests {
     }
 
     #[test]
+    fn independent_outputs_survive_profile_save() {
+        let mut p = Prefs::default();
+        p.output.tiktok_track = 2;
+        p.output.vertical_track = 3;
+        p.output.tiktok_kbps = 3800;
+        p.output.tiktok_short_edge = 720;
+        p.record_keyint = 4;
+        p.stream_max_kbps = 9000;
+        p.record_max_kbps = 17000;
+        p.replay_seconds = 600;
+        let saved = serde_json::to_string(&p).unwrap();
+        let mut p = serde_json::from_str::<Prefs>(&saved).unwrap().cleaned().unwrap();
+        let out = p.output_more();
+        assert_eq!((out.tiktok_track, out.vertical_track), (2, 3));
+        assert_eq!((out.tiktok_kbps, out.tiktok_short_edge), (3800, 720));
+        assert_eq!((p.stream_encode().tracks, p.stream_encode().max_kbps), (1, 9000));
+        assert_eq!((p.record_encode().keyint_sec, p.record_encode().max_kbps), (4, 17000));
+        assert_eq!(p.replay_seconds, 600);
+        p.output.tiktok_track = 7;
+        assert!(p.cleaned().is_err());
+    }
+
+    #[test]
     fn old_settings_file_keeps_old_behavior() {
         // 새 칸이 하나도 없는 옛 설정 파일.
         let old = r#"{"video":{"width":1280,"height":720,"fps":30},"stream_video_kbps":4500,
@@ -900,6 +942,8 @@ mod tests {
         assert!(settings.target_more.is_empty());
         let more = prefs.output_more();
         assert_eq!(more.stream.id, "obs_nvenc_h264_tex");
+        assert_eq!((more.tiktok_track, more.vertical_track, more.tiktok_kbps, more.tiktok_short_edge), (0, 0, 0, 0));
+        assert_eq!(prefs.record_encode().keyint_sec, 2);
         assert!(more.stream.settings.is_null());
         assert_eq!((more.stream.width, more.stream.height), (0, 0));
         assert!(more.vertical.id.is_empty());

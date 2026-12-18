@@ -2,7 +2,7 @@
 
 OBS 엔진(`libobs`)으로 돌아가는 Windows 용 방송 송출 프로그램이다. 화면은 Rust(Tauri 2)로 새로 만들었다.
 
-아직 초기 판(0.3.0)이다. 실제 방송에 쓰기 전에 충분히 시험해 보기 바란다.
+아직 초기 판(0.3.1)이다. 실제 방송에 쓰기 전에 충분히 시험해 보기 바란다.
 
 ## 할 수 있는 것
 
@@ -62,7 +62,7 @@ OBS 엔진(`libobs`)으로 돌아가는 Windows 용 방송 송출 프로그램�
 - **유케 오버레이 → 오버레이 추가**에서 항목을 고르면 소스 설정이 열린다. 기존 소스는 **소스 → 속성**에서 **TikTok에도 표시**를 바꾼다. 일반 채널의 표시 설정은 유지된다. 같은 장면에서 같은 소스를 여러 번 배치하면 해당 소스의 모든 배치에 적용된다.
 - 오버레이는 기본적으로 일반 채널에만 표시된다. 유케의 채팅·알림·공지·타이머 등 허용된 페이지에만 체크할 수 있다. 엑셀 순위표, 랭킹, 확인되지 않은 웹 주소, 화면·창·게임 캡처, 그룹, 중첩 장면과 필터가 있는 소스는 차단한다. 웹 소스 주소를 바꾸면 체크를 해제한다.
 - 표시 중인 일반 카메라와 단색은 기본으로 켜진다. 이미지·텍스트·로컬 영상은 직접 켠다. 소스별 체크 상태는 장면 묶음에 저장되고 송출 중 변경도 반영된다. 스튜디오 모드에서는 실제 출력 장면이 바뀔 때 TikTok도 바뀐다. 세로 방송은 세로 캔버스가 켜져 있으면 해당 배치를 사용한다.
-- 표시할 영상이 없으면 시작을 거부하고 방송 중에는 TikTok에 검은 화면을 보낸다. 입력 영상 자체에 합성된 그래픽은 제거되지 않는다. 오디오는 공유되므로 방송 전 믹서와 각 화면을 확인한다.
+- 표시할 영상이 없으면 시작을 거부하고 방송 중에는 TikTok에 검은 화면을 보낸다. 입력 영상 자체에 합성된 그래픽은 제거되지 않는다. 영상 표시 여부와 소리 트랙은 별도로 설정한다.
 - Streamlabs 로그인 송출과 TikTok으로 식별한 직접 연결에 적용한다. 임의 중계 주소의 최종 목적지를 알 수 없으므로 직접 연결할 때는 **틱톡 → 키로 연결**을 사용하고 대상에 장면 연동 표시가 있는지 확인한다.
 
 설치 중 **TikTok LIVE · Streamlabs 공식 서버에서 다운로드**를 선택하거나 HooK Live에서 **채널 연결 → 틱톡 → 키 없이 연결 · Streamlabs 설치**를 누른다. 앱에서 설치했다면 완전히 종료한 뒤 다시 연다. 설치 파일에는 메모리 누수를 수정한 [r144-hook1 DLL과 소스](integrations/streamlabs/README.md)가 포함된다. 신규 설치는 Windows PowerShell 5.1로 Streamlabs 공식 서버에서 r144 보조 파일을 받고 OBS 32.1.0 구성과 합쳐 전체 파일의 SHA-256을 검사한다. 자동 업데이트는 이미 설치된 원본 r144가 검증된 경우에만 다운로드 없이 DLL을 갱신한다. 네트워크 오류나 검증 실패 시 기존 파일을 보존한다.
@@ -80,9 +80,16 @@ OBS 플러그인과 스크립트의 일반 송출은 저장된 대상을 사용�
 
 [네 방송 프로그램과의 비교 및 로컬 송출 검증 결과](research/studio-comparison.md)
 
+### 출력별 설정과 녹화 품질
+
+- **설정 → 출력별 설정**에서 TikTok 전용 비트레이트와 짧은 변의 최대 해상도를 지정한다. 비트레이트를 입력하면 TikTok 인코더에 CBR과 키프레임 2초를 적용한다. 비우면 일반 송출 설정을 따른다. 해상도 제한은 방향에 맞춰 비율을 유지하고 원본을 확대하지 않는다.
+- 예를 들어 **믹서 → 고급 오디오 속성**에서 마이크는 트랙 1과 2, 음악은 트랙 1에만 넣는다. 기본 방송은 트랙 1, TikTok은 트랙 2로 고르면 TikTok에는 마이크만 나간다. 일반 세로 화면도 별도 트랙을 고를 수 있다. 기본값은 기존 방송 트랙이다. 새 소스를 넣은 뒤에는 트랙을 다시 확인한다.
+- **설정**에서 Ctrl+F로 항목을 찾고 Esc로 검색을 지운다. **송출**의 빠른 설정은 자동 인코더에서 비트레이트, CBR, 속도, 키프레임을 설정한다. 해상도나 프레임 수는 바꾸지 않는다. 출력 설정은 저장한 뒤 다음 송출·녹화부터 적용된다.
+- 자동 인코더에서는 송출과 녹화 각각 VBR 최대값을 지정할 수 있다. 녹화 키프레임 간격도 따로 조절할 수 있다. 인코더를 직접 선택한 경우 해당 인코더의 세부 설정을 사용한다. 용량과 메모리 예상치는 목표 비트레이트 기반으로 실제 사용량과 차이가 있다.
+
 ### 클립과 가상 카메라
 
-- **설정 → 녹화 → 다시보기 길이**를 5~120초 사이로 지정한다. **다시보기 켜기**를 누르고 2초가 지난 뒤부터 **클립 저장**이 가능하다. 녹화 폴더에 기본 화면과 소리를 MKV로 저장한다. 기본 길이는 30초이고 메모리 제한은 256MB다. 키프레임과 수집 시간에 따라 길이가 달라진다.
+- **설정 → 녹화 → 다시보기 길이**를 5~600초 사이로 지정한다. **다시보기 켜기**를 누르고 2초가 지난 뒤부터 **클립 저장**이 가능하다. 녹화 폴더에 기본 화면과 선택한 첫 녹음 트랙을 MKV로 저장한다. 기본 길이는 30초이고 기본 메모리 제한은 256MB다. 메모리 한도와 키프레임, 수집 시간에 따라 길이가 달라진다.
 - **가상 카메라 시작**을 누른 뒤 받는 앱에서 **OBS Virtual Camera**를 선택한다. 현재 기본 출력 영상만 전달한다. 소리는 받는 앱에서 별도로 설정한다. 장치가 없다면 [OBS의 Windows 등록 안내](https://obsproject.com/kb/virtual-camera-troubleshooting)를 따른 뒤 HooK Live를 다시 연다.
 - **설정 → 단축키**에서 클립 저장, 다시보기 켜기·끄기, 가상 카메라 시작·중지를 지정할 수 있다. 송출을 중지해도 녹화, 다시보기, 가상 카메라는 각자 계속 작동한다.
 - 수동으로 연결할 때는 **채널 연결 → 틱톡**에서 **키로 연결**을 선택한다. 플러그인이 없으면 수동 연결창이 바로 열린다. [LIVE 센터](https://livecenter.tiktok.com/activity/obs_onboarding)에서 받은 서버 주소와 키를 입력한다.
@@ -97,26 +104,30 @@ installer/            설치 파일(NSIS) 스크립트
 scripts/              OBS 파일 놓기, 설치 파일 묶기
 ```
 
-OBS 엔진과 플러그인은 고치지 않고 OBS Studio 32.1.0 공식 배포본을 그대로 쓴다. 이 저장소에는 들어 있지 않다.
+OBS Studio 32.1.0 공식 배포본의 플러그인과 데이터를 사용한다. `obs.dll`은 같은 버전의 소스에 [데이터 경로 해제 수정](patches/obs-32.1.0-empty-data-paths.patch)을 적용해 빌드한다. 마지막 경로를 지울 때 빈 배열까지 해제하며 아직 등록된 다른 경로는 유지한다.
 
 ## 빌드
 
-필요한 것: Windows 10/11 64비트, Rust(msvc), Visual Studio Build Tools, Microsoft Edge WebView2.
+Windows 10/11 64비트, Rust(msvc), Visual Studio 2022 C++ Build Tools, CMake 3.28 이상, Git, Python 3.9 이상(64비트), Microsoft Edge WebView2가 필요하다. `cmake`와 `python`을 PATH에 추가한다.
 
 1. [OBS Studio 32.1.0](https://github.com/obsproject/obs-studio/releases/tag/32.1.0) 의 `OBS-Studio-32.1.0-Windows-x64.zip` 을 받아 푼다.
-2. 빌드한다.
+2. OBS 소스와 새 빌드 폴더를 준비한다. 아래 예시의 경로는 짧은 영문 경로로 바꿔도 된다. 스크립트는 지정한 커밋을 별도 폴더에 풀고 수정한 뒤 엔진만 빌드한다. 원본 소스 폴더는 변경하지 않는다. CMake가 필요한 의존성을 내려받는다.
 
    ```powershell
+   git clone --depth 1 --branch 32.1.0 https://github.com/obsproject/obs-studio.git C:\obs-src
+   .\scripts\build-libobs.ps1 -ObsSource C:\obs-src -WorkDir C:\hook-obs
    cargo build -p studio-app
    ```
 
 3. OBS 파일을 실행 폴더에 놓는다(처음 한 번).
 
    ```powershell
-   .\scripts\prepare-obs.ps1 -ObsDir <zip 을 푼 폴더> -OutDir .\target\debug
+   .\scripts\prepare-obs.ps1 -ObsDir <zip 을 푼 폴더> -OutDir .\target\debug -LibobsDll C:\hook-obs\obs.dll
    ```
 
 4. `target\debug\studio-app.exe` 를 실행한다.
+
+배치와 패키징 단계에서 각각 실제 DLL에 경로를 1,000회 등록·삭제하고 중복 경로와 남은 경로의 파일 검색도 확인한다. `python -I tests/obs-data-paths.py .\target\debug --cycles`로 같은 프로세스에서 엔진을 30회 재시작하는 시험까지 할 수 있다. 정상 종료 시 엔진 기록의 마지막 측정값은 `Number of memory leaks: 0`이다.
 
 화면 없이 엔진만 시험하려면 `cargo run -p studio-engine --bin smoke` 를 쓴다.
 
@@ -128,11 +139,11 @@ OBS 파일을 준비한 뒤 `cargo run --locked -p studio-engine --bin smoke -- 
 
 ```powershell
 cargo build --release -p studio-app
-.\scripts\prepare-obs.ps1 -ObsDir <zip 을 푼 폴더> -OutDir .\target\release
+.\scripts\prepare-obs.ps1 -ObsDir <zip 을 푼 폴더> -OutDir .\target\release -LibobsDll C:\hook-obs\obs.dll
 .\scripts\package.ps1 -ReleaseDir .\target\release -OutDir <결과 폴더>
 ```
 
-Windows 인증서 저장소에 코드 서명 인증서와 개인 키가 있으면 패키지 명령에 `-SigningThumbprint <지문>`과 선택 사항인 `-TimestampServer <주소>`를 지정한다. 실행 파일과 설치 파일에 SHA-256 서명을 적용하고 검증한다. 지문을 지정하지 않으면 서명하지 않는다.
+Windows 인증서 저장소에 코드 서명 인증서와 개인 키가 있으면 패키지 명령에 `-SigningThumbprint <지문>`과 선택 사항인 `-TimestampServer <주소>`를 지정한다. 실행 파일과 수정한 `obs.dll`, 설치 파일에 SHA-256 서명을 적용하고 검증한다. 지문을 지정하지 않으면 서명하지 않는다.
 
 ## 자료가 놓이는 곳
 

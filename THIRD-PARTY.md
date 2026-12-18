@@ -5,9 +5,11 @@ HooK Live 는 GNU General Public License 3판 또는 그 뒤 판(GPL-3.0-or-late
 
 - HooK Live 소스 코드: https://github.com/BNAENTK/hook-live
 
-설치 폴더에는 아래 프로그램이 고치지 않은 그대로 들어 있다. 각자의 라이선스를 따른다.
+설치 폴더에 포함된 프로그램은 각자의 라이선스를 따른다.
 
 ## 방송 엔진
+
+HooK Live는 [OBS Studio 32.1.0 원본](https://github.com/obsproject/obs-studio/tree/5533a277e4400203b50114c993f89878d50a27b9)의 `libobs/obs.c`에서 마지막 데이터 경로를 지울 때 배열도 해제하도록 수정했다(2026-12-18). 설치 폴더에 `obs-32.1.0-empty-data-paths.patch`를 함께 제공한다. 해당 HooK Live 버전의 소스에서 `scripts/build-libobs.ps1`과 README의 빌드 절차를 확인할 수 있다.
 
 | 이름 | 판 | 라이선스 | 소스 코드 |
 | --- | --- | --- | --- |

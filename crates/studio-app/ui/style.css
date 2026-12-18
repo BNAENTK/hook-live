@@ -195,7 +195,7 @@ body {
 .list .state.is-live { color: var(--ok); }
 .list .state.is-bad { color: var(--danger); }
 
-select, input[type="text"], input[type="password"], input[type="number"], textarea {
+select, input[type="text"], input[type="password"], input[type="number"], input[type="search"], textarea {
   padding: 7px 9px;
   border: 1px solid var(--line-2);
   border-radius: 8px;
@@ -549,7 +549,22 @@ html.is-short {
 /* ── 설정 화면: 왼쪽 목차 + 한 묶음씩 ───────────────────────────── */
 .settings-wrap { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 12px; min-height: 0; padding: 0 16px; }
 .settings-wrap .settings { padding: 0 6px 0 0; min-height: 0; }
-.set-nav { display: flex; flex-direction: column; gap: 2px; align-self: start; }
+.set-nav { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow-y: auto; }
+.settings-search, .quick-tune { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 13px; }
+.settings-search input { width: min(290px, 45vw); }
+.settings [data-sec="routes"] .hint + .grid2 { margin-top: 12px; }
+.quick-tune { margin: 10px 0; }
+.quick-tune .btn { min-height: 32px; }
+.settings-summary, #route-mixes { background: var(--bg); border-radius: 8px; padding: 10px 12px; margin: 8px 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+#route-mixes > div { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 10px; padding: 6px 0; }
+#route-mixes > div + div { border-top: 1px solid var(--line); }
+.settings .is-error, #route-mixes .is-error { color: var(--danger); }
+.settings [aria-invalid="true"] { border-color: var(--danger); }
+.settings .savebar { z-index: 2; border-top: 1px solid var(--line); }
+.settings .savebar button { flex-shrink: 0; }
+.settings .grid2 { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.settings .grid2 .field { min-width: 0; }
+@media (max-width: 840px) { .settings .grid2 { grid-template-columns: minmax(0,1fr); } }
 .set-nav button { padding: 8px 12px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); text-align: left; font-weight: 600; cursor: pointer; }
 .set-nav button:hover { background: var(--hover); }
 .set-nav button.is-on { background: var(--brand-soft); color: var(--brand-ink); }

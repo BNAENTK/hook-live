@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { clock, inspectBroadcast, outputStatus, offerTikTok, streamlabsOutput } from "../crates/studio-app/ui/broadcast.js";
+import { recordingBudget } from "../crates/studio-app/ui/output-logic.js";
 
 const prefs = { stream_video_kbps: 6000, stream_audio_kbps: 160 };
 const snap = {
@@ -11,6 +12,27 @@ const snap = {
 };
 const target = { name: "하나", server: "rtmp://127.0.0.1/live", enabled: true, has_key: true, layout: "main" };
 const portrait = { ...target, name: "둘", layout: "vertical" };
+
+test("TikTok과 세로 송출의 트랙·화질·음소거 경고를 따로 계산한다", () => {
+  const s = { ...snap, fixed_sources: [{}], fixed_size: { width: 1080, height: 1920 },
+    vertical: { width: 720, height: 1280 }, audio: [{ name: "mic", db: -10, tracks: 5 }] };
+  const p = { ...prefs, stream_track: 1, output: { tiktok_track: 2, vertical_track: 3, tiktok_short_edge: 720,
+    tiktok_kbps: 3500, track_kbps: [160, 96, 128] } };
+  const report = inspectBroadcast(s, [target, portrait, { ...target, name: "TikTok", fixed: true }], p);
+  assert.deepEqual(report.destinations.map(d => d.track), [1, 3, 2]);
+  assert.equal(report.destinations[2].size, "720×1280");
+  assert.equal(report.destinations[2].kbps, 3596);
+  assert.equal(report.destinations[1].kbps, (p.vertical_video_kbps || p.stream_video_kbps) + 128);
+  assert.match(report.warnings.join(), /TikTok.*트랙 2/);
+});
+
+test("녹화 용량은 모든 트랙을 더하고 다시보기 메모리는 첫 트랙만 계산한다", () => {
+  const b = recordingBudget("cbr", 12000, [160, 320], 600, 256);
+  assert.equal(b.gb, 5.616);
+  assert.equal(b.mb, 870);
+  assert.equal(b.limited, true);
+  assert.equal(recordingBudget("cqp", 12000, [160], 30, 256), null);
+});
 
 test("플러그인이 준비되고 켜 둔 수동 대상이 없을 때만 기본 버튼으로 TikTok을 연다", () => {
   assert.equal(offerTikTok(false, []), false);

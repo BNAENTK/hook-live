@@ -89,6 +89,9 @@ pub struct Prefs {
     pub video: VideoSpec,
     pub vertical: bool,
     pub stream_video_kbps: u32,
+    pub stream_max_kbps: u32,
+    pub record_max_kbps: u32,
+    pub record_keyint: u32,
     pub vertical_video_kbps: Option<u32>,
     pub stream_audio_kbps: u32,
     pub prefer_hardware: bool,
@@ -163,6 +166,9 @@ impl Default for Prefs {
             vertical: false,
             stream_video_kbps: 6000,
             vertical_video_kbps: None,
+            stream_max_kbps: 0,
+            record_max_kbps: 0,
+            record_keyint: 2,
             stream_audio_kbps: 160,
             prefer_hardware: true,
             stream_encoder: EncoderChoice::Auto,
@@ -217,7 +223,13 @@ impl Prefs {
         self.stream_height = clean_height(self.stream_height);
         self.stream_delay = self.stream_delay.min(1800);
         self.stream_track = self.stream_track.clamp(1, 6);
-        self.replay_seconds = self.replay_seconds.clamp(5, 120);
+        self.replay_seconds = self.replay_seconds.clamp(5, 600);
+        if self.output.tiktok_track > 6 || self.output.vertical_track > 6 {
+            bail!("TikTok과 세로 방송의 소리 트랙을 확인하세요. 기본값 또는 1~6만 사용할 수 있습니다.");
+        }
+        self.stream_max_kbps = self.stream_max_kbps.min(150_000);
+        self.record_max_kbps = self.record_max_kbps.min(150_000);
+        self.record_keyint = self.record_keyint.clamp(1, 10);
         self.record_video_kbps = self.record_video_kbps.clamp(500, 100_000);
         self.record_cqp = self.record_cqp.clamp(1, 51);
         self.record_height = clean_height(self.record_height);
@@ -263,6 +275,7 @@ impl Prefs {
         s.encoder = self.stream_encoder;
         s.rate = self.stream_rate;
         s.keyint_sec = self.stream_keyint;
+        s.max_kbps = self.stream_max_kbps;
         s.speed = self.stream_speed;
         s.cqp = self.stream_cqp;
         s.height = self.stream_height;
@@ -278,6 +291,8 @@ impl Prefs {
         );
         s.encoder = self.record_encoder;
         s.rate = self.record_rate;
+        s.max_kbps = self.record_max_kbps;
+        s.keyint_sec = self.record_keyint;
         s.speed = self.record_speed;
         s.cqp = self.record_cqp;
         s.height = self.record_height;

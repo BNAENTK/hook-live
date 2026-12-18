@@ -276,6 +276,7 @@ function buildRecord() {
     ui.replayPrefix = line("앞말");
     ui.replaySuffix = line("뒷말");
     ui.replayMb = number(16, 8192);
+    ui.replayMb.id = "set-replay-mb";
     replay.append(grid(
       field("다시보기 파일 이름의 앞말", ui.replayPrefix),
       field("다시보기 파일 이름의 뒷말", ui.replaySuffix),
@@ -453,7 +454,8 @@ function simpleFields(ids) {
 function syncStream() {
   if (!options || !ui.streamForm) return;
   const id = encoderId($("set-stream-enc"));
-  for (const node of simpleFields(["set-stream-rate", "f-stream-vb", "f-stream-cqp", "set-stream-keyint", "set-stream-speed"])) {
+  $("stream-tune").hidden = !!id;
+  for (const node of simpleFields(["set-stream-rate", "f-stream-vb", "f-stream-max", "f-stream-cqp", "set-stream-keyint", "set-stream-speed"])) {
     node.classList.toggle("om-off", !!id);
   }
   mount("stream", id, ui.streamForm, "송출 인코더 세부 설정");
@@ -492,7 +494,7 @@ function syncRecord() {
   ui.recNote.textContent = takes.length ? `이 형식이 담을 수 있는 코덱: ${takes.join(", ").toUpperCase()}` : "";
 
   const id = encoderId($("set-rec-enc"));
-  for (const node of simpleFields(["set-rec-rate", "f-rec-vb", "f-rec-cqp", "set-rec-speed"])) node.classList.toggle("om-off", !!id);
+  for (const node of simpleFields(["set-rec-rate", "f-rec-vb", "f-rec-max", "set-rec-keyint", "f-rec-cqp", "set-rec-speed"])) node.classList.toggle("om-off", !!id);
   mount("record", custom ? "" : id, ui.recForm, "녹화 인코더 세부 설정");
   showNamePreview();
 }
@@ -717,6 +719,7 @@ export async function collectOutputMore(prefs) {
   const record = recordId ? settings[`record:${recordId}`] : null;
   if (Number.isFinite(record?.bitrate)) prefs.record_video_kbps = Math.max(500, Math.min(100000, Math.round(record.bitrate)));
   if (rates[record?.rate_control]) prefs.record_rate = rates[record.rate_control];
+  if (Number.isFinite(record?.keyint_sec) && record.keyint_sec >= 1 && record.keyint_sec <= 10) prefs.record_keyint = Math.round(record.keyint_sec);
 
   let tracks = 0;
   for (const node of ui.ffTracks.querySelectorAll("input")) {

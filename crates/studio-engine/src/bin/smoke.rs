@@ -181,6 +181,19 @@ fn more_run(dir: &std::path::Path) -> anyhow::Result<()> {
 
     // 형식마다 1초씩 녹화한다. x264 에 따로 정한 설정과 출력 크기 다시 맞추기, 소리 트랙 이름을 같이 먹인다.
     let simple = EncodeSettings::simple(3000, 128, false);
+    let mut vbr = simple;
+    vbr.rate = RateControl::Vbr;
+    vbr.max_kbps = 4500;
+    vbr.keyint_sec = 1;
+    vbr.tracks = 3;
+    for id in ["obs_qsv11_v2", "obs_nvenc_h264_tex"] {
+        anyhow::ensure!(more::encoder_seed(id, &vbr)["max_bitrate"] == 4500);
+    }
+    anyhow::ensure!(more::encoder_seed("h264_texture_amf", &vbr)["ffmpeg_opts"] == "PeakBitrate=4500000 VBVBufferSize=4500000");
+    let path = dir.join("vbr-tracks.mkv");
+    e.record_layout(&path, "mkv", vbr, Layout::Main, RecordOptions::default())?;
+    std::thread::sleep(Duration::from_millis(3400));
+    anyhow::ensure!(e.stop_recording()?.metadata()?.len() > 0);
     let pick = EncoderPick {
         id: "obs_x264".into(),
         settings: json!({ "rate_control": "CRF", "crf": 30, "preset": "ultrafast", "keyint_sec": 1 }),
@@ -279,7 +292,8 @@ fn more_run(dir: &std::path::Path) -> anyhow::Result<()> {
         },
         ..OutputMore::default()
     });
-    e.start_replay(&dir, 5, simple)?;
+    e.start_replay(&dir, 600, simple)?;
+    anyhow::ensure!(e.snapshot().replay_seconds == Some(600));
     std::thread::sleep(Duration::from_secs(2));
     e.save_replay()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -428,6 +442,20 @@ fn split_loopback() -> anyhow::Result<()> {
         e.set_source_route(&key, id, false)?;
     }
     if portrait_main {e.set_vertical(true)?;}
+    // Use two synthetic tones on disjoint mixes. Never open a capture device.
+    if let Some(folder) = std::env::var_os("HOOK_SPLIT_TONES") {
+        for (tone, mask) in [(440, if portrait_main { 4 } else { 1 }), (880, 2)] {
+            let wav = std::path::Path::new(&folder).join(format!("{tone}.wav"));
+            let audio = e.add_source("ffmpeg_source", &format!("Tone {tone}"), Some(&json!({
+                "local_file": wav.to_string_lossy().replace('\\', "/"), "is_local_file": true, "looping": true
+            })))?;
+            e.set_tracks(&audio, mask)?;
+        }
+        e.set_output_more(studio_engine::OutputMore {
+            tiktok_track: 2, vertical_track: 3, tiktok_kbps: 550, tiktok_short_edge: 288,
+            ..Default::default()
+        });
+    }
     wait(2400);
     let preview = e.fixed_preview(!portrait_main)?;
     let center = preview.len()/2 + if portrait_main {480*2} else {270*2};

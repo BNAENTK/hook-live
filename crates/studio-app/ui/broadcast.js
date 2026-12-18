@@ -1,3 +1,37 @@
+import { parseSize } from "./output-logic.js";
+
+export function outputSize(video, prefs, fixed) {
+  if (!video) return "세로 꺼짐";
+  const { width, height } = video;
+  const edge = fixed && prefs.output?.tiktok_short_edge;
+  const manual = parseSize(prefs.output?.stream_scale);
+  const even = v => Math.max(2, Math.floor(v / 2) * 2);
+  if (edge) {
+    const short = Math.min(width, height);
+    if (edge < short) return even(width * edge / short) + "×" + even(height * edge / short);
+  } else if (manual) {
+    const { width: w, height: h } = manual;
+    return (width >= height) === (w >= h) ? w + "×" + h : h + "×" + w;
+  } else if (prefs.stream_height >= 144 && prefs.stream_height < height) {
+    return even(width * prefs.stream_height / height) + "×" + even(prefs.stream_height);
+  }
+  return width + "×" + height;
+}
+
+export function outputMix(prefs, fixed, vertical) {
+  const out = prefs.output ?? {};
+  const track = (fixed ? out.tiktok_track : vertical ? out.vertical_track : 0) || prefs.stream_track || 1;
+  const custom = out.encoder_settings?.["vertical:" + out.vertical_encoder];
+  const video = (fixed ? out.tiktok_kbps : vertical ? custom?.bitrate || prefs.vertical_video_kbps : 0) || prefs.stream_video_kbps;
+  const audio = out.track_kbps?.[track - 1] || prefs.stream_audio_kbps;
+  return { track, kbps: video + audio };
+}
+
+export function audibleSources(audio, track) {
+  return audio.filter(a => a.active !== false && !a.muted && a.db > -60 && a.monitoring !== 1 &&
+    (!track || ((a.tracks ?? 63) & (1 << (track - 1)))));
+}
+
 // 방송 점검은 실제 출력 장면과 켜진 대상만 기준으로 한다.
 export function inspectBroadcast(snap, targets, prefs, signals) {
   const enabled = targets.filter(t => t.enabled);
@@ -29,19 +63,28 @@ export function inspectBroadcast(snap, targets, prefs, signals) {
     }
     if (!t.fixed) layouts.add(t.layout);
     destinations.push({
-      name: t.name + (t.fixed ? " · 장면 연동" : ""), host, size: video ? video.width + "×" + video.height : "세로 꺼짐",
-      kbps: (vertical ? prefs.vertical_video_kbps ?? prefs.stream_video_kbps : prefs.stream_video_kbps) + prefs.stream_audio_kbps,
+      name: t.name + (t.fixed ? " · 장면 연동" : ""), host, size: outputSize(video, prefs, t.fixed),
+      ...outputMix(prefs, t.fixed, vertical),
     });
   }
-  const audible = snap.audio.filter(a => a.active !== false && !a.muted && a.db > -60 && a.monitoring !== 1);
+  const audible = audibleSources(snap.audio);
   if (!audible.length) {
     warnings.push("방송으로 내보낼 소리가 모두 꺼져 있거나 장치가 없습니다.");
-  } else if (signals) {
-    if (audible.every(a => signals.get(a.uuid)?.silent)) {
+  } else {
+    const tracks = new Set(destinations.map(d => d.track));
+    for (const track of tracks) {
+      const sources = audibleSources(audible, track);
+      const names = destinations.filter(d => d.track === track).map(d => d.name).join(", ");
+      if (!sources.length) warnings.push(names + "에 보낼 소리가 없습니다. 트랙 " + track + "을 확인하세요.");
+      else if (signals && tracks.size > 1 && sources.every(a => signals.get(a.uuid)?.silent))
+        warnings.push(names + "의 트랙 " + track + "에 최근 5초간 소리 신호가 없습니다.");
+    }
+    const used = audible.filter(a => [...tracks].some(t => (a.tracks ?? 63) & (1 << (t - 1))));
+    if (signals && used.length && tracks.size === 1 && used.every(a => signals.get(a.uuid)?.silent)) {
       warnings.push("최근 5초 동안 오디오 신호가 감지되지 않았습니다. 믹서를 확인하세요.");
     }
-    for (const a of audible) {
-      if (signals.get(a.uuid)?.hot) warnings.push(a.name + "의 피크가 0 dB에 가깝습니다. 음량을 확인하세요.");
+    for (const a of used) {
+      if (signals?.get(a.uuid)?.hot) warnings.push(a.name + "의 피크가 0 dB에 가깝습니다. 음량을 확인하세요.");
     }
   }
   if (snap.program != null && snap.program !== snap.current) {

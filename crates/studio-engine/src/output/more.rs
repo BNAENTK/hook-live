@@ -533,6 +533,11 @@ pub struct TargetMore {
 /// 출력을 만들 때 간단 설정 위에 덮는 값 전부. 송출·녹화를 시작하기 바로 전에 넣어 둔다.
 #[derive(Clone, Default)]
 pub struct OutputMore {
+    /// 0 inherits the main mix, rate or scale. Track numbers are one-based.
+    pub tiktok_track: u32,
+    pub vertical_track: u32,
+    pub tiktok_kbps: u32,
+    pub tiktok_short_edge: u32,
     pub stream: EncoderPick,
     /// 세로 화면 송출용. id 가 비어 있으면 가로와 같은 인코더·설정을 쓴다.
     pub vertical: EncoderPick,
@@ -556,9 +561,31 @@ pub struct OutputMore {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
     Stream,
+    TikTok,
     Vertical,
     Record,
     Replay,
+}
+
+#[test]
+fn output_routes_are_independent_and_never_upscale_tiktok() {
+    let mut more = OutputMore {
+        tiktok_track: 6, vertical_track: 3, tiktok_short_edge: 720,
+        ..OutputMore::default()
+    };
+    let main = EncodeSettings::simple(6000, 160, false);
+    assert_eq!(more.track_mask(Role::TikTok, 1).unwrap(), 32);
+    assert_eq!(more.track_mask(Role::Vertical, 1).unwrap(), 4);
+    assert_eq!(more.track_mask(Role::Record, 7).unwrap(), 7);
+    assert_eq!(more.track_mask(Role::Stream, 1).unwrap(), 1);
+    for (w, h, expected) in [(1920, 1080, (1280, 720)), (1080, 1920, (720, 1280))] {
+        let (width, height, _) = more.scaled(Role::TikTok, &main, w, h).unwrap();
+        assert_eq!((width, height), expected);
+        assert!(more.scaled(Role::Stream, &main, w, h).is_none());
+    }
+    assert!(more.scaled(Role::TikTok, &main, 360, 640).is_none());
+    more.tiktok_track = 7;
+    assert!(more.track_mask(Role::TikTok, 1).is_err());
 }
 
 fn registered(id: &str) -> bool {
@@ -588,9 +615,22 @@ pub fn is_twitch(server: &str) -> bool {
 }
 
 impl OutputMore {
+    pub(super) fn track_mask(&self, role: Role, fallback: u32) -> anyhow::Result<u32> {
+        let track = match role {
+            Role::TikTok => self.tiktok_track,
+            Role::Vertical => self.vertical_track,
+            _ => 0,
+        };
+        match track {
+            0 => Ok(fallback),
+            1..=6 => Ok(1 << (track - 1)),
+            _ => bail!("출력별 소리 트랙은 1~6 중에서 선택하세요."),
+        }
+    }
+
     fn pick(&self, role: Role) -> &EncoderPick {
         match role {
-            Role::Stream => &self.stream,
+            Role::Stream | Role::TikTok => &self.stream,
             Role::Vertical if self.vertical.id.is_empty() => &self.stream,
             Role::Vertical => &self.vertical,
             Role::Record | Role::Replay => &self.record,
@@ -625,6 +665,18 @@ impl OutputMore {
 
     /// 영상 인코더 설정. 그 인코더에 따로 정해 둔 것이 있으면 그것을, 없으면 간단 설정을 옮겨 쓴다.
     pub(super) fn video_settings(&self, role: Role, video_id: &str, settings: &EncodeSettings, video_kbps: u32) -> Data {
+        if role == Role::TikTok && self.tiktok_kbps != 0 {
+            let kbps = self.tiktok_kbps.clamp(500, 51_000);
+            let mut fixed = *settings;
+            fixed.rate = RateControl::Cbr;
+            fixed.keyint_sec = 2;
+            let data = self.stream.custom(video_id)
+                .unwrap_or_else(|| simple_video_settings(video_id, &fixed, kbps));
+            data.set_str("rate_control", "CBR");
+            data.set_int("bitrate", kbps as i64);
+            data.set_int("keyint_sec", 2);
+            return data;
+        }
         match self.pick(role).custom(video_id) {
             Some(custom) => {
                 // 세로 화면이 가로 인코더의 설정을 같이 쓸 때는 비트레이트만 세로용 값으로 바꾼다.
@@ -640,6 +692,14 @@ impl OutputMore {
     /// 인코더가 내보낼 크기와 거르개. 바꾸지 않으면 `None`.
     pub(super) fn scaled(&self, role: Role, settings: &EncodeSettings, bw: u32, bh: u32) -> Option<(u32, u32, obs::obs_scale_type)> {
         let pick = self.pick(role);
+        if role == Role::TikTok && self.tiktok_short_edge != 0 {
+            // Keep the TikTok canvas orientation and aspect ratio. Never enlarge.
+            let edge = self.tiktok_short_edge;
+            let short = bw.min(bh);
+            if edge >= short || edge < 144 { return None; }
+            let scale = |v: u32| (v as u64 * edge as u64 / short as u64) as u32 / 2 * 2;
+            return Some((scale(bw), scale(bh), pick.filter.raw()));
+        }
         if pick.width >= 32 && pick.height >= 32 {
             // 가로용으로 적은 크기를 세로 화면에 쓸 때는 가로·세로를 바꿔 쓴다.
             let (w, h) = match (bw >= bh) == (pick.width >= pick.height) {
@@ -661,7 +721,7 @@ impl OutputMore {
     /// 소리 인코더 id. 골라 둔 것이 이 PC 에 없으면 AAC 로 돌아간다.
     pub(super) fn audio_id(&self, role: Role) -> String {
         let id = match role {
-            Role::Stream | Role::Vertical => &self.stream_audio,
+            Role::Stream | Role::Vertical | Role::TikTok => &self.stream_audio,
             Role::Record | Role::Replay => &self.record_audio,
         };
         let is_audio = |id: &str| unsafe {

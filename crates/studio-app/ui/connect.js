@@ -5,6 +5,7 @@
 import { $, el, invoke, listen } from "./api.js";
 import { openModal, closeModal, isModalOpen } from "./dialogs.js";
 import { app, state } from "./shared.js";
+import { outputMix, outputSize, audibleSources } from "./broadcast.js";
 
 /**
  * server: 미리 채울 서버 주소("" 이면 플랫폼 화면에서 복사해야 한다)
@@ -170,11 +171,17 @@ export function openFixed() {
       el("div", { class: "fixed-frame" }, canvas),
       result, refresh, error,
       el("p", { class: "hint", text: "장면을 전환하면 TikTok도 따라갑니다. 표시할 소스가 없으면 검은 화면이 나갑니다." }),
-      el("p", { class: "hint", text: "소리는 공유됩니다. 입력 영상에 이미 합성된 순위표는 제거할 수 없습니다." })));
+      el("p", { class: "hint", text: "설정 → 출력별 설정에서 TikTok 화질과 소리 트랙을 바꿀 수 있습니다. 입력 영상에 합성된 순위표는 제거할 수 없습니다." })));
   let revision = 0, rendered = false;
   function summary() {
-    result.textContent = extra.size ? "함께 송출 · " + [...extra].map(t => t.name).join(", ") :
-      (locked ? "방송 중 · 표시 변경 즉시 적용" : "TikTok 방송 방향은 모든 장면에 적용됩니다.");
+    const prefs = state.prefs ?? {};
+    const { track } = outputMix(prefs, true, false);
+    const [w, h] = [size.width, size.height].sort((a, b) => portrait ? a - b : b - a);
+    const sources = audibleSources(state.snap.audio ?? [], track);
+    const info = outputSize({ width: w, height: h }, prefs, true) + " · 트랙 " + track +
+      (sources.length ? " · 소리 " + sources.length + "개" : " · 보낼 소리 없음");
+    result.textContent = locked ? "방송 중 · 표시 변경 즉시 적용" :
+      info + (extra.size ? " · 함께 송출 " + [...extra].map(t => t.name).join(", ") : "");
   }
   async function draw() {
     const seq = ++revision;

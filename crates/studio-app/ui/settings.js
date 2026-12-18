@@ -8,6 +8,7 @@ import { initCompat, loadCompat } from "./compat.js";
 import { collectHotkeys, drawHotkeys, hotkeyLabel, keyInput } from "./hotkeys.js";
 import { initGeneral, loadGeneral, saveGeneral } from "./general.js";
 import { drawStudioSettings } from "./studio-settings.js";
+import { fillRoutes, readRoutes, initTuning, refreshTuning, invalidTuning, filterSettings } from "./tuning.js";
 import { collectOutputMore, fillOutputMore, initOutputMore, loadOutputMore } from "./output-more.js";
 
 const CANVASES = [[1920, 1080], [1280, 720], [2560, 1440], [3840, 2160], [1080, 1920]];
@@ -108,6 +109,8 @@ function drawRules() {
 // ── 채우기, 저장 ─────────────────────────────────────────────────────
 
 function syncFields() {
+  $("f-stream-max").hidden = $("set-stream-rate").value !== "vbr";
+  $("f-rec-max").hidden = $("set-rec-rate").value !== "vbr";
   const streamCqp = $("set-stream-rate").value === "cqp";
   $("f-stream-vb").hidden = streamCqp;
   $("f-vertical-vb").hidden = streamCqp;
@@ -134,6 +137,7 @@ function fill() {
   fillSelect($("set-stream-enc"), encoderOptions(), p.stream_encoder ?? "auto");
   fillSelect($("set-stream-rate"), RATES, p.stream_rate ?? "cbr");
   $("set-stream-vb").value = p.stream_video_kbps;
+  $("set-stream-max").value = p.stream_max_kbps || "";
   $("set-stream-cqp").value = p.stream_cqp ?? 23;
   $("set-vertical-vb").value = p.vertical_video_kbps ?? "";
   fillSelect($("set-stream-ab"), [96, 128, 160, 192, 320].map((v) => [v, String(v)]), p.stream_audio_kbps);
@@ -150,6 +154,8 @@ function fill() {
   fillSelect($("set-rec-enc"), encoderOptions(), p.record_encoder ?? "auto");
   fillSelect($("set-rec-rate"), RATES, p.record_rate ?? "cbr");
   $("set-rec-vb").value = p.record_video_kbps;
+  $("set-rec-max").value = p.record_max_kbps || "";
+  $("set-rec-keyint").value = p.record_keyint ?? 2;
   $("set-rec-cqp").value = p.record_cqp ?? 20;
   fillSelect($("set-rec-speed"), SPEEDS, p.record_speed ?? "balanced");
   fillSelect($("set-rec-height"), HEIGHTS, p.record_height ?? 0);
@@ -183,9 +189,23 @@ function fill() {
   syncFields();
   // 인코더별 설정, 영상·소리 형식, 네트워크, 녹화 파일 같은 고급 출력 설정(output-more.js).
   fillOutputMore(p);
+  fillRoutes(p.output);
+  refreshTuning();
+  filterSettings(section);
 }
 
 async function save() {
+  const issue = invalidTuning();
+  if (issue) {
+    showSection(issue.field.closest("[data-sec]").dataset.sec);
+    issue.field.setAttribute("aria-invalid", "true");
+    issue.field.setAttribute("aria-describedby", "set-msg");
+    setSay(issue.message, true);
+    issue.field.focus();
+    issue.field.scrollIntoView({ block: "center" });
+    return;
+  }
+  if ($("set-save").disabled) return;
   const [width, height] = $("set-canvas").value.split("x").map(Number);
   const hotkeys = collectHotkeys();
   let tracks = 0;
@@ -194,6 +214,7 @@ async function save() {
   }
   try {
     // 꾸미기 화면 등에서 그사이 바뀐 값(워터마크, 배경음악)을 덮어쓰지 않게 지금 값을 다시 읽는다.
+    $("set-save").disabled = true;
     const fresh = await invoke("prefs_get");
     const prefs = {
       ...fresh,
@@ -203,6 +224,7 @@ async function save() {
       stream_encoder: $("set-stream-enc").value,
       stream_rate: $("set-stream-rate").value,
       stream_video_kbps: clamp("set-stream-vb", 500, 51000, 6000),
+      stream_max_kbps: clamp("set-stream-max", 0, 150000, 0),
       stream_cqp: clamp("set-stream-cqp", 1, 51, 23),
       vertical_video_kbps: $("set-vertical-vb").value === "" ? null : clamp("set-vertical-vb", 500, 51000, 6000),
       stream_audio_kbps: Number($("set-stream-ab").value),
@@ -218,13 +240,15 @@ async function save() {
       record_encoder: $("set-rec-enc").value,
       record_rate: $("set-rec-rate").value,
       record_video_kbps: clamp("set-rec-vb", 500, 100000, 12000),
+      record_max_kbps: clamp("set-rec-max", 0, 150000, 0),
+      record_keyint: clamp("set-rec-keyint", 1, 10, 2),
       record_cqp: clamp("set-rec-cqp", 1, 51, 20),
       record_speed: $("set-rec-speed").value,
       record_height: Number($("set-rec-height").value) || 0,
       record_tracks: tracks || 1,
       record_split_min: clamp("set-rec-split", 0, 1440, 0),
       record_remux: $("set-rec-remux").checked,
-      replay_seconds: clamp("set-replay", 5, 120, 30),
+      replay_seconds: clamp("set-replay", 5, 600, 30),
 
       ptt_key: $("ptt-slot").querySelector("input")?.value ?? "",
       hotkeys,
@@ -240,7 +264,12 @@ async function save() {
     };
     // 고급 출력 설정을 덮어쓴다. 잘못 적은 칸이 있으면 저장하지 않고 알린다.
     const problem = await collectOutputMore(prefs);
-    if (problem) return setSay(problem, true);
+    if (problem) {
+      setSay(problem, true);
+      $("set-msg").focus();
+      return;
+    }
+    Object.assign(prefs.output ??= {}, readRoutes());
     // 일반·접근성 설정은 프로필과 상관없이 따로 저장된다.
     await saveGeneral();
     const saved = await invoke("prefs_save", { prefs });
@@ -251,10 +280,13 @@ async function save() {
     if (saved.failed_hotkeys?.length) {
       setSay(`저장했습니다. 다만 이 단축키는 다른 프로그램이 쓰고 있어 잡지 못했습니다: ${saved.failed_hotkeys.map(hotkeyLabel).join(", ")}`, true);
     } else {
-      setSay("저장했습니다.");
+      setSay(saved.snap.streaming || saved.snap.recording || saved.snap.replay_seconds ?
+        "저장했습니다. 출력 설정은 다음 시작부터 적용됩니다." : "저장했습니다.");
     }
   } catch (e) {
     setSay(String(e), true);
+  } finally {
+    $("set-save").disabled = false;
   }
 }
 
@@ -327,8 +359,9 @@ async function importCollection(dir) {
 
 function showSection(name) {
   section = name;
-  for (const b of $("set-nav").querySelectorAll("button")) b.classList.toggle("is-on", b.dataset.sec === name);
-  for (const panel of $("set-body").querySelectorAll("[data-sec]")) panel.hidden = panel.dataset.sec !== name;
+  $("set-search").value = "";
+  filterSettings(section);
+  if (state.prefs) refreshTuning();
   $("set-body").scrollTop = 0;
 }
 
@@ -354,6 +387,7 @@ export function initSettings() {
   initCompat();
   initGeneral();
   initOutputMore(openSettings);
+  initTuning(() => filterSettings(section), setSay);
   for (const b of $("set-nav").querySelectorAll("button")) b.addEventListener("click", () => showSection(b.dataset.sec));
   for (const id of ["set-stream-rate", "set-rec-rate", "set-stream-enc", "set-rec-enc", "set-rec-format"]) {
     $(id).addEventListener("change", syncFields);

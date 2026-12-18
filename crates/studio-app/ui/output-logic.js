@@ -1,5 +1,13 @@
 // 고급 출력 설정 화면이 쓰는 셈. 화면 요소를 건드리지 않아 따로 시험할 수 있다.
 
+// Recording uses every selected track. The replay encoder only takes the first.
+export function recordingBudget(rate, video, audio, seconds, limitMb) {
+  if (!["cbr", "vbr"].includes(rate) || !video || !audio.length) return null;
+  const gb = (video + audio.reduce((total, k) => total + k, 0)) * 3600 / 8_000_000;
+  const mb = Math.ceil((video + audio[0]) * seconds * 1000 / (8 * 1024 * 1024));
+  return { gb, mb, limited: mb > limitMb };
+}
+
 /** OBS 의 "일반 FPS 값" 목록: [보여 줄 글자, 분자, 분모]. */
 export const COMMON_FPS = [
   ["10", 10, 1],

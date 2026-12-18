@@ -5,11 +5,15 @@
 
 use std::fs::{self, File};
 use std::io::{LineWriter, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use libobs_wrapper::enums::ObsLogLevel;
 use libobs_wrapper::logger::ObsLogger;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, WaitForSingleObject, THREAD_SYNCHRONIZE};
 
 /// 남겨 두는 기록 파일 수. 프로그램을 켤 때마다 하나씩 생긴다.
 const KEEP: usize = 10;
@@ -19,8 +23,32 @@ const KEEP: usize = 10;
 /// (`startup::browser_hw_accel_told` 로 알 수 있다).
 const MODULES_NEXT: &str = "[libobs-wrapper]: Adding module paths";
 
+/// The wrapper starts an actor but does not expose its JoinHandle. Keep only
+/// synchronization rights on that thread, without retaining the OBS runtime.
+#[derive(Debug)]
+pub(crate) struct ObsThread(OwnedHandle);
+
+impl ObsThread {
+    fn current() -> Option<Self> {
+        // SAFETY: OpenThread returns an owned handle on success. The caller
+        // checks for null and transfers it exactly once to OwnedHandle.
+        unsafe {
+            let handle = OpenThread(THREAD_SYNCHRONIZE, 0, GetCurrentThreadId());
+            if handle.is_null() { return None; }
+            Some(Self(OwnedHandle::from_raw_handle(handle)))
+        }
+    }
+
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+        // SAFETY: self keeps this SYNCHRONIZE handle alive for the whole wait.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), millis) == 0 }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FileLog {
+    actor: Option<mpsc::Sender<ObsThread>>,
     file: Option<LineWriter<File>>,
     /// 개발 빌드에서는 콘솔에도 같이 찍는다.
     console: bool,
@@ -28,7 +56,7 @@ pub(crate) struct FileLog {
 
 impl FileLog {
     /// `dir` 에 새 기록 파일을 연다. 파일을 못 열어도 엔진은 켜져야 하므로 실패하지 않는다.
-    pub(crate) fn open(dir: &Path) -> Self {
+    pub(crate) fn open(dir: &Path) -> (Self, mpsc::Receiver<ObsThread>) {
         let file = fs::create_dir_all(dir)
             .and_then(|()| {
                 prune(dir);
@@ -40,10 +68,12 @@ impl FileLog {
             })
             .map(LineWriter::new)
             .ok();
-        Self {
+        let (tx, rx) = mpsc::channel();
+        (Self {
+            actor: Some(tx),
             file,
             console: cfg!(debug_assertions),
-        }
+        }, rx)
     }
 }
 
@@ -52,9 +82,16 @@ impl ObsLogger for FileLog {
         // libobs 가 켜진 뒤 딸린 플러그인을 불러오기 직전에 libobs-wrapper 가 남기는 줄이다. 그 사이에
         // 끼어들 자리가 여기뿐이라, 플러그인이 읽을 값을 이때 넘긴다(`startup::before_modules` 설명 참고).
         if msg.starts_with(MODULES_NEXT) {
+            // ObsModules::add_paths runs synchronously on the actor at startup.
+            if let Some(tx) = self.actor.take() {
+                if let Some(actor) = ObsThread::current() {
+                    let _ = tx.send(actor);
+                }
+            }
             crate::startup::before_modules();
         }
         let msg = redact_stream_urls(msg);
+        let (level, msg) = shutdown_diagnostic(level, &msg);
         if self.console {
             println!("[{level:?}] {msg}");
         }
@@ -62,6 +99,47 @@ impl ObsLogger for FileLog {
             let _ = writeln!(file, "{} [{level:?}] {msg}", stamp(false));
         }
     }
+}
+
+#[test]
+fn shutdown_waits_for_thread_exit_and_not_just_cleanup_start() {
+    let (tx, rx) = mpsc::channel();
+    let (finish, wait) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tx.send(ObsThread::current().unwrap()).unwrap();
+        wait.recv().unwrap();
+    });
+    let handle = rx.recv().unwrap();
+    assert!(!handle.wait(Duration::ZERO));
+    finish.send(()).unwrap();
+    assert!(handle.wait(Duration::from_secs(5)));
+    worker.join().unwrap();
+}
+
+// libobs-wrapper 10.0.2 assumes that the data-path array always leaks, even
+// appending its explanation to a clean shutdown. Keep the measured count.
+fn shutdown_diagnostic(level: ObsLogLevel, msg: &str) -> (ObsLogLevel, &str) {
+    const NOTICE: &str = " (this is an issue in the OBS source code that cannot be fixed)";
+    match msg.strip_suffix(NOTICE) {
+        Some(line @ "Number of memory leaks: 0") => (level, line),
+        Some(line @ "Number of memory leaks: 1") => (ObsLogLevel::Error, line),
+        _ => (level, msg),
+    }
+}
+
+#[test]
+fn shutdown_diagnostic_preserves_counts_and_reports_one_leak() {
+    for count in [0, 1] {
+        let line = format!("Number of memory leaks: {count}");
+        let raw = format!("{line} (this is an issue in the OBS source code that cannot be fixed)");
+        let (level, msg) = shutdown_diagnostic(ObsLogLevel::Info, &raw);
+        assert_eq!(msg, line);
+        assert_eq!(matches!(level, ObsLogLevel::Error), count == 1);
+    }
+    let raw = "Number of memory leaks: 2";
+    let (level, msg) = shutdown_diagnostic(ObsLogLevel::Error, raw);
+    assert!(matches!(level, ObsLogLevel::Error));
+    assert_eq!(msg, raw);
 }
 
 fn redact_stream_urls(mut msg: String) -> String {

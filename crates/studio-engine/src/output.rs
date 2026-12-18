@@ -144,7 +144,22 @@ fn simple_video_settings(video_id: &str, settings: &EncodeSettings, video_kbps: 
             (RateControl::Cbr, _) => vs.set_str("rate_control", "CBR"),
             (RateControl::Vbr, _) => {
                 vs.set_str("rate_control", "VBR");
-                vs.set_int("max_bitrate", video_kbps as i64 * 3 / 2);
+                let peak = if settings.max_kbps == 0 {
+                    u64::from(video_kbps) * 3 / 2
+                } else {
+                    u64::from(settings.max_kbps.max(video_kbps))
+                };
+                // OBS 32.1 x264 and AMF don't read the NVENC/QSV max_bitrate key.
+                // Leave their original buffer defaults intact on existing profiles.
+                match video_id {
+                    X264 if settings.max_kbps != 0 =>
+                        vs.set_str("x264opts", &format!("vbv-maxrate={peak} vbv-bufsize={peak}")),
+                    "h264_texture_amf" if settings.max_kbps != 0 => {
+                        let bits = peak * 1000;
+                        vs.set_str("ffmpeg_opts", &format!("PeakBitrate={bits} VBVBufferSize={bits}"));
+                    }
+                    _ => vs.set_int("max_bitrate", peak as i64),
+                }
             }
             // x264 는 같은 뜻의 방식을 CRF 라고 부른다.
             (RateControl::Cqp, true) => {
@@ -194,7 +209,7 @@ impl Encoders {
     ) -> anyhow::Result<Self> {
         let vs = more.video_settings(role, video_id, settings, video_kbps);
 
-        let mask = settings.tracks & 0b11_1111;
+        let mask = more.track_mask(role, settings.tracks)? & 0b11_1111;
         let mut tracks: Vec<usize> = (0..obs::MAX_AUDIO_MIXES as usize)
             .filter(|bit| mask & (1 << bit) != 0)
             .collect();
@@ -456,6 +471,8 @@ pub struct TargetSpec {
 #[derive(Clone, Copy)]
 pub struct EncodeSettings {
     pub video_kbps: u32,
+    /// VBR peak in kbps. Zero keeps the previous 1.5x default.
+    pub max_kbps: u32,
     pub audio_kbps: u32,
     /// `encoder` 가 `Auto` 일 때 그래픽 카드 인코더를 먼저 쓸지.
     pub prefer_hardware: bool,
@@ -477,6 +494,7 @@ impl EncodeSettings {
     pub fn simple(video_kbps: u32, audio_kbps: u32, prefer_hardware: bool) -> Self {
         Self {
             video_kbps,
+            max_kbps: 0,
             audio_kbps,
             prefer_hardware,
             encoder: EncoderChoice::Auto,
@@ -749,7 +767,7 @@ impl Outputs {
         if let Some(view) = &self.fixed_view {
             self.enc_fixed = Some(Encoders::create(
                 &format!("stream{seq}fixed"), video_id, &settings, settings.video_kbps,
-                view.video(), false, Role::Stream, &self.more,
+                view.video(), false, Role::TikTok, &self.more,
             )?);
         }
         if targets.iter().any(|t| !t.fixed && t.layout == Layout::Main) {
@@ -1112,7 +1130,7 @@ impl Outputs {
 
     pub fn start_replay(&mut self, dir: &Path, seconds: u32, settings: EncodeSettings) -> anyhow::Result<()> {
         if self.replay.is_some() { bail!("이미 다시보기를 수집 중입니다."); }
-        let seconds = seconds.clamp(5, 120);
+        let seconds = seconds.clamp(5, 600);
         // 저장 폴더, 파일 이름(앞말·뒷말), 길이와 메모리 한도.
         let opts = self.more.replay_settings(dir, seconds)?;
         let mut last = anyhow!("다시보기 버퍼를 열 수 없습니다.");

@@ -235,6 +235,7 @@ Section "Uninstall"
     Delete "$INSTDIR\install-streamlabs.ps1"
     Delete "$INSTDIR\HooK-Live-Streamlabs-r144-hook1.zip"
     Delete "$INSTDIR\THIRD-PARTY.txt"
+    Delete "$INSTDIR\obs-32.1.0-empty-data-paths.patch"
     Delete "$INSTDIR\Pretendard-OFL.txt"
     IfFileExists "$INSTDIR\obs-plugins\*.*" un_wait
     IfFileExists "$INSTDIR\data\*.*" un_wait

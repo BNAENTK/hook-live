@@ -2,7 +2,7 @@
 #
 # 먼저 해 둘 것:
 #   cargo build --release -p studio-app
-#   .\scripts\prepare-obs.ps1 -ObsDir <OBS zip 을 푼 폴더> -OutDir <target\release>
+#   .\scripts\prepare-obs.ps1 -ObsDir <OBS zip 을 푼 폴더> -OutDir <target\release> -LibobsDll <수정한 obs.dll>
 #
 # 사용: .\scripts\package.ps1 -ReleaseDir <target\release> -OutDir <결과 폴더> [-MakeNsis <makensis.exe>]
 #
@@ -62,6 +62,10 @@ foreach ($folder in 'data','obs-plugins','platforms','styles','imageformats','ic
 }
 Get-ChildItem -LiteralPath $ReleaseDir -File | Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('obs-amf-test.exe','obs-ffmpeg-mux.exe','obs-nvenc-test.exe','obs-qsv-test.exe') } | Copy-Item -Destination $stage
 Copy-Item "$PSScriptRoot\install-streamlabs.ps1" $stage
+Set-HookLiveSignature (Join-Path $stage 'obs.dll')
+& python -I "$root\tests\obs-data-paths.py" $stage
+if ($LASTEXITCODE) { throw 'OBS shutdown check failed. Rebuild obs.dll with scripts/build-libobs.ps1.' }
+Copy-Item "$root\patches\obs-32.1.0-empty-data-paths.patch" $stage
 # The compatibility DLL comes with source and notices. The browser helpers
 # remain an optional download directly from Streamlabs.
 $addon = 'HooK-Live-Streamlabs-r144-hook1.zip'

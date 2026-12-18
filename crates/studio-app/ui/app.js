@@ -810,7 +810,7 @@ function checkBeforeLive(quiet = false, tiktok = false) {
     el("h3", { text: "출력 장면 · " + report.scene }),
     ...report.destinations.map(d => el("div", { class: "check-dest" },
       el("strong", { text: d.name }), el("span", { text: d.host }),
-      el("b", { text: d.size + " · " + d.kbps.toLocaleString() + " kbps" }))),
+      el("b", { text: d.size + " · 트랙 " + d.track + " · " + d.kbps.toLocaleString() + " kbps" }))),
     el("p", { class: "note", text: "설정 기준 총 업로드 약 " + (report.kbps / 1000).toFixed(2) + " Mbps · " + state.snap.video.fps + " fps" }),
     ...report.errors.map(text => el("p", { class: "check-error", text })),
     ...report.warnings.map(text => el("p", { class: "check-warn", text })),

@@ -5,15 +5,17 @@
 # 띄워, OBS 화면에 창을 붙이는 플러그인(obs-websocket, frontend-tools, VST 등)을 받아 준다
 # (crates/studio-engine/src/ui.rs).
 #
-# 사용: .\scripts\prepare-obs.ps1 -ObsDir <zip 을 푼 폴더> -OutDir <실행 폴더>
+# 사용: .\scripts\prepare-obs.ps1 -ObsDir <zip 을 푼 폴더> -OutDir <실행 폴더> -LibobsDll <수정한 obs.dll>
 param(
     [Parameter(Mandatory = $true)][string]$ObsDir,
     [Parameter(Mandatory = $true)][string]$OutDir,
+    [Parameter(Mandatory = $true)][string]$LibobsDll,
     # 브라우저 소스(CEF, 약 250MB)를 빼고 싶을 때만 준다.
     [switch]$NoBrowser
 )
 
 $ErrorActionPreference = 'Stop'
+if (!(Test-Path -LiteralPath $LibobsDll -PathType Leaf)) { throw 'Run scripts/build-libobs.ps1 first.' }
 foreach ($d in 'bin\64bit', 'data', 'obs-plugins\64bit') {
     if (-not (Test-Path (Join-Path $ObsDir $d))) { throw "OBS 폴더에 $d 가 없다: $ObsDir" }
 }
@@ -32,7 +34,10 @@ function Copy-Tree($from, $to, $xf, $xd) {
 # iconengines 등)는 실행 파일 옆에 그대로 있어야 한다.
 # obs-frontend-api.dll 과 obs-scripting.dll 도 여기서 같이 복사된다. 플러그인과 스크립트가 프로그램에
 # 말을 거는 길이라, HooK Live 가 그 뒤를 받아 준다(crates/studio-engine/src/frontend.rs).
-Copy-Tree (Join-Path $ObsDir 'bin\64bit') $OutDir @('obs64.*', '*.pdb') @()
+Copy-Tree (Join-Path $ObsDir 'bin\64bit') $OutDir @('obs64.*', '*.pdb', 'obs.dll') @()
+Copy-Item -LiteralPath $LibobsDll -Destination (Join-Path $OutDir 'obs.dll') -Force
+& python -I "$PSScriptRoot\..\tests\obs-data-paths.py" $OutDir
+if ($LASTEXITCODE) { throw 'OBS data path regression. Check the patched obs.dll.' }
 
 # 플러그인은 두 곳에 나눠 놓는다.
 #   obs-plugins\64bit  엔진이 켜질 때 libobs-wrapper 가 제 스레드에서 불러온다.
